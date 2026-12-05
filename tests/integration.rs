@@ -64,6 +64,7 @@ fn plan_then_apply_multi_dir() {
     riff()
         .args([
             "plan",
+            "-v",
             "-d",
             ".",
             "-d",
@@ -473,4 +474,29 @@ fn force_overwrites_foreign_target_in_chain() {
     assert_eq!(std::fs::read_to_string(d.join("b")).unwrap(), "A");
     assert_eq!(std::fs::read_to_string(d.join("c")).unwrap(), "B");
     assert!(!d.join(".riff-plan").exists());
+}
+
+#[test]
+fn plan_pair_listing_needs_verbose() {
+    let d = fresh("planv");
+    touch(&d.join("a.JPG"));
+    // Default verbosity: plan file written, no pair listing.
+    let out = riff()
+        .args(["plan", "update", "/\\.JPG$/", ".jpg"])
+        .current_dir(&d)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .to_vec();
+    let s = String::from_utf8(out).unwrap();
+    assert!(!s.contains("a.JPG"), "pair listing needs -v: {s}");
+    assert!(d.join(".riff-plan").is_file());
+    // -v: the pair listing appears.
+    riff()
+        .args(["-f", "-v", "plan", "update", "/\\.JPG$/", ".jpg"])
+        .current_dir(&d)
+        .assert()
+        .success()
+        .stdout(contains("a.JPG"));
 }

@@ -32,7 +32,7 @@ pub struct Global {
     /// Errors only.
     #[arg(short = 'q', long = "quiet", global = true, action = clap::ArgAction::Count, conflicts_with = "verbose")]
     pub quiet: u8,
-    /// Extra detail: plan file path, execution order, cycle/temp notes.
+    /// Verbose: plan pair listing, execution order, etc
     #[arg(short = 'v', long = "verbose", global = true, action = clap::ArgAction::Count, conflicts_with = "quiet")]
     pub verbose: u8,
     /// Full debug output; implies -v and disables truncation.
@@ -58,7 +58,7 @@ pub struct Global {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Scan + filter + validate, write the plan file, print the pairs.
+    /// Scan + filter + validate, write the plan file
     Plan(Plan),
     /// Like `plan`, then open the plan file in $VISUAL/$EDITOR, re-parse and
     /// re-validate. Rewrites the file only if pruning/trimming changed it.

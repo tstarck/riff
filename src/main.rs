@@ -397,7 +397,7 @@ fn req_from_renamed(r: &filter::Renamed) -> Req {
     Req::new(r.rel.clone(), relp(dir, &r.dst), None)
 }
 
-/// `plan`: pipeline → validate → write plan file → print the pairs.
+/// `plan`: pipeline → validate → write plan file
 fn cmd_plan(cli: &cli::Cli, out: &output::Out, p: &cli::Plan) -> Result<(), MainError> {
     let so = pipeline(cli, out, &p.scan, &p.filters.filters)?;
     let reqs: Vec<Req> = so
@@ -430,18 +430,22 @@ fn cmd_plan(cli: &cli::Cli, out: &output::Out, p: &cli::Plan) -> Result<(), Main
     std::fs::write(&so.plan_path, pf.render()).map_err(|e| {
         MainError::fail(format!("writing plan file {}: {e}", so.plan_path.display()))
     })?;
-    for (i, r) in reqs.iter().enumerate() {
-        report_step(
-            out,
-            i + 1,
-            &order::Step {
-                dir: r.dir().to_string(),
-                from: r.sname().to_string(),
-                to: r.dname().to_string(),
-                kind: order::Kind::Normal,
-            },
-        );
+
+    if out.level() >= 2 {
+        for (i, r) in reqs.iter().enumerate() {
+            report_step(
+                out,
+                i + 1,
+                &order::Step {
+                    dir: r.dir().to_string(),
+                    from: r.sname().to_string(),
+                    to: r.dname().to_string(),
+                    kind: order::Kind::Normal,
+                },
+            );
+        }
     }
+
     if reqs.is_empty() {
         out.info("no files to rename");
     }
