@@ -1,22 +1,22 @@
 # riff
 
-Riff is a safe and efficient file mass-rename utility supporting filters and multiple workflows.
+Riff is a powerful and safe file batch rename utility using filters and workflows.
 
 ## Usage
 
 ### Workflows
 
-**One-shot, no plan file**
+#### One-shot, no plan
 
-- `riff exec [FILTER...]` — scan, apply the filters, rename in one step. Add `-n` to compute and print the rename pairs without touching anything.
+- `riff exec [FILTER...]` — Scan for files, apply filters, and rename the files in one step. Use `-n` for a dry-run mode to see what would happen.
 
-**Plan-file workflow** (default plan file: `./.riff-plan`)
+#### Plan file workflow
 
-1. `riff plan [FILTER...]` — scan, apply the filters, write the plan file, print the pairs. Never renames anything.
-2. `riff edit [FILTER...]` — like `plan`, then open the plan file in `$VISUAL` (falling back to `$EDITOR`) so you can review, reorder, or hand-write pairs. The saved file is re-parsed and re-validated before it is finalized.
-3. `riff apply` — execute the pairs stored in the plan file: no scanning, no filters. The plan file is deleted on success; `-k` keeps it, and `-n` validates and prints without renaming.
+1. `riff plan [FILTER...]` — Scan for files, apply filters, and write a plan file (default `.riff-plan`). Does not rename anything yet.
 
-Plan-file paths are relative to the plan file's own directory, so a plan written in one place can be applied from any working directory.
+2. Open the plan file, review, and make changes as desired.
+
+3. `riff apply` — Rename files as defined in the plan. The plan file is deleted on success, or use `-k` to keep it.
 
 ### Filters
 
@@ -24,50 +24,62 @@ Filters are positional arguments, applied left to right to each file name. A fil
 
 | Filter | Usage | Effect |
 | ------ | ----- | ------ |
+| `insert` | `insert TEXT [@POS] [pad:N] [ord] [roman] [from:N]` | Insert `TEXT` at `@POS` (default: end; negative counts from the end). `#` runs in `TEXT` are replaced by a counter that increments per renamed entry — `for *.jpg insert pic##` yields `pic1.jpg`, `pic2.jpg`, …; `pad:N` zero-pads, `ord` appends `st`/`nd`/`rd`/`th`, `roman` switches to roman numerals, `from:N` sets the start value. |
+| `delete` | `delete /PATTERN/` | Remove every match. |
+| `cut` | `cut START LEN` | Keep only the substring from `START` with length `LEN` (1-based). |
+| `update` | `update /PATTERN/ REPL` | Regex substitution. `$1`/`$name` group references are validated at parse time; an invalid reference is an error. |
 | `lowercase` | `lowercase` | Lowercase the name. |
 | `uppercase` | `uppercase` | Uppercase the name. |
 | `titlecase` | `titlecase [c]` | Uppercase the first char and the char after every separator (whitespace, `_ , : ; - ( ) [ ]`). With `c`, uppercase only the first char of each word. |
 | `squash` | `squash` | Transliterate Latin diacritics to ASCII (`café` → `cafe`); other scripts pass through unchanged. |
-| `update` | `update /PATTERN/ REPL` | Regex substitution. `$1`/`$name` group references are validated at parse time; an invalid reference is an error. |
-| `delete` | `delete /PATTERN/` | Remove every match. |
-| `cut` | `cut START LEN` | Keep only the substring from `START` with length `LEN` (1-based). |
-| `insert` | `insert TEXT [@POS] [pad:N] [ord] [roman] [from:N]` | Insert `TEXT` at `@POS` (default: end; negative counts from the end). `#` runs in `TEXT` are replaced by a counter that increments per renamed entry — `for *.jpg insert pic##` yields `pic1.jpg`, `pic2.jpg`, …; `pad:N` zero-pads, `ord` appends `st`/`nd`/`rd`/`th`, `roman` switches to roman numerals, `from:N` sets the start value. |
-| `for` | `for PATTERN FILTER` | Apply the single next filter only to names matching `PATTERN` — a glob (which does not cross `/`), or a regex when wrapped in `/…/`. |
 
-`--ignore-case` makes regex arguments and `for` scopes case-insensitive.
+| Keyword | Usage | Effect |
+| ------- | ----- | ------ |
+| `for` | `for PATTERN FILTER` | Apply the next filter only to names matching `PATTERN` — a glob (which does not cross `/`), or a regex when wrapped in `/…/`. |
 
 ### Plan file
 
-Default location `./.riff-plan` (override with `--plan-file PATH`). Format:
+By default the plan file is written to and read from `.riff-plan` in current working directory. Use `--plan-file PATH` to override.
+
+Format:
 
 ```
-# a line that is not a pair marker is a comment
+any line that is not a rename pair is a comment; no particular comment syntax needed
 < old name
 > new name
 ```
 
-- A pair is a line starting with `<` immediately followed by a line starting with `>`; exactly one space after each marker is stripped, the remainder is trimmed (with a warning if anything was trimmed).
-- Paths are relative to the plan file's directory, so plans are portable across working directories.
-- A dangling `<` or orphan `>` is a warning with a line number, never an error; empty or NUL-containing names are errors.
-- Comments are preserved with their positions; the file is rewritten only when the content actually changed.
+Rules:
+
+- A rename pair is a line starting with `<` immediately followed by a line starting with `>`
+- Any other content in the file is ignored as a comment
+- Exactly one space after each marker is stripped and the remainder of the line is used as filename
+- Paths are relative to the directory of the plan file i.e. plan file is not limited to current working directory
+
+Behaviour:
+
+- A dangling `<` or orphan `>` prints a warning with a line number
+- Empty filenames or NUL-containing names are errors
+- Comments are preserved with their positions; the file is rewritten only when the content actually changed
+- See **Name hygiene** below for more
 
 ### Global options
 
 | Option | Effect |
 | ------ | ------ |
-| `-d DIR` | Scan root, resolved against the CWD; repeatable. Each root is scanned non-recursively (there is no recursive mode in v1). Default: `.` |
-| `-H`, `--hidden` | Include dot-entries (default: excluded). `.riff*` names are always excluded. |
-| `--include-dirs` | Also scan/rename directories (default: regular files only). |
-| `-a`, `--all` | `plan`/`edit`: also write unchanged entries into the plan file. |
-| `--prune-missing` / `--prune-same` | `edit`: drop pairs whose source no longer exists on disk / whose rename is a no-op. |
-| `-n`, `--dry-run` | `exec`/`apply`: print the plan, rename nothing (apply keeps the plan file). |
-| `-k`, `--keep-plan` | `apply`: keep the plan file after success. |
-| `-f`, `--force` | `plan`: overwrite an existing plan file. `exec`/`apply`: allow overwriting a target that exists on disk but is not part of the plan. The only data-loss switch. |
-| `-v` / `-q` / `--debug` | More detail / errors only / full debug output (also disables truncation). |
+| `-d DIR` | Scan root, resolved against the CWD. Multiple roots are allowed. Each root is scanned non-recursively. Optional, default: `.` |
+| `-H`, `--hidden` | Include dot-entries (default: excluded). Any `.riff*` names are always excluded. |
+| `--include-dirs` | Scan/rename directories too. Default is to ignore anything but regular files. |
+| `-a`, `--all` | In `plan` mode: also write unchanged entries into the plan file. Default is to write only changed name pairs. |
+| `--prune-missing` / `--prune-same` | In `edit` mode: drop pairs whose source no longer exists on disk / whose rename is a no-op. |
+| `-n`, `--dry-run` | In `exec`/`apply` mode: Make no changes, rename nothing, keep the plan file. |
+| `-k`, `--keep-plan` | In `apply` mode: do not remove the plan file after successful renames. |
+| `-f`, `--force` | In `plan` mode: overwrite an existing plan file. In `exec`/`apply` mode: allow overwriting a target that exists on disk but is not part of the plan. |
+| `-v` / `-q` / `--debug` | More detail / errors only / full debug output. |
 | `--byte-sort` | Byte-wise sort instead of the default natural sort. |
 | `--ignore-case` | Case-insensitive regex arguments and `for` scopes. |
 | `--no-color` | Disable ANSI colours (also: `NO_COLOR`, `RIFF_NO_COLOR`). |
-| `--plan-file PATH` | Plan file location (default `./.riff-plan`). |
+| `--plan-file PATH` | Plan file location (instead of default `.riff-plan`). |
 
 Exit codes: `0` success, `1` failure, `2` usage error.
 
@@ -75,42 +87,43 @@ Exit codes: `0` success, `1` failure, `2` usage error.
 
 ### Collision avoidance
 
-Rename pairs are grouped by directory, and within each directory form a transfer graph from current names to target names. riff orders the renames so that every file is moved only into a name that is already vacated or free:
+Rename pairs are grouped by directory, and within each directory form a transfer graph from current names to target names. Riff orders the renames so that every file is moved only into a name that is already vacated or free:
 
 - Chains are topologically ordered: `a→b, b→c` runs `b→c` first, then `a→b`.
 - Cycles (`a→b, b→a`) are broken through a temporary name in the same directory.
-- A target occupied by a file that is itself a source in the plan is fine — it is moved out of the way first.
-- A target occupied by a file that is **not** part of the plan is refused without `-f`; that overwrite is the one data-loss case the tool guards against.
 - Two pairs targeting the same name, or a pair whose destination is in a different directory than its source, are plan-time errors.
+- A target occupied by a file that is **not** part of the plan is refused.
+
+The `-f` flag can be used to force overwrite existing files, but by default Riff always guards against any data loss.
 
 ### Safety model
 
-- `plan` and `edit` never rename anything; `exec -n` and `apply -n` compute and print without touching the file system.
-- `apply` re-validates every pair against the disk before renaming: a pair whose source has vanished is reported as `plan is stale (line N)`, the command exits `1`, and the plan file is kept for inspection.
-- `plan` refuses to overwrite an existing plan file without `-f`; with no TTY to prompt on, that is an error rather than a silent overwrite.
+- The `plan` mode never renames anything.
+- The `plan` mode refuses to overwrite an existing plan file (unless `-f` is used).
+- Dry-run mode (`exec -n` and `apply -n`) compute and print without changing anything.
+- The `apply` mode re-validates every pair against the disk before renaming. A pair whose source has vanished is reported as stale, and the command uses exit value `1`.
 - Filenames that cannot be represented (NUL, newline, path separator in a filter result) are rejected before anything runs.
 
 ### Case handling
 
-- A rename that only changes letter case is a no-op on a case-insensitive file system; riff detects this per directory (probed once, cached) and warns.
-- On a case-sensitive file system a case-only rename does take effect, and riff still warns to flag it.
-- Two pairs whose destinations differ only by case also produce a warning.
+- A rename that only changes letter case can be a no-op on some file systems. Riff detects and prints a warning on case-insensitive file systems.
+- On a case-sensitive file system a case-only rename does take effect.
+- Two pairs whose destinations differ only by case produces a warning.
 
 ### Name hygiene
 
-- Filter results and plan-file names are normalized: leading/trailing whitespace is trimmed, with a warning naming the file.
+- Filter results and plan file names are normalized: leading/trailing whitespace is trimmed, with a warning naming the file.
 - Unusual whitespace (tabs, non-breaking spaces) and multiple adjacent spaces in a name produce a warning.
 - A filter result containing a path separator is an error: filters rename within a directory, they never move files between directories.
 
 ### Scanning and sorting
 
-- The default scan root is the CWD; `-d` adds more roots. Scanning is never recursive in v1.
-- Dot-entries are skipped unless `-H`; names beginning with `.riff` are always skipped — that prefix is the plan-file namespace — as is the active plan file itself when it lies inside a scanned directory.
-- File lists are natural-sorted by default (`img2` before `img10`); `--byte-sort` gives plain byte order.
+- Dot-entries are skipped unless `--hidden` is used. Names beginning with `.riff` are always skipped and therefore that prefix can safely be used as the plan file namespace.
+- File lists are natural-sorted by default (`img2` before `img10`). The `--byte-sort` flag gives plain sorting order.
 
 ### Output
 
-- Long names are truncated to the terminal width (CJK-width aware); `--debug` disables truncation.
+- Long names are truncated to the terminal width (CJK-width aware) except when `--debug` flag is used.
 - Colours are off when stdout is not a TTY, with `--no-color`, or with `NO_COLOR`/`RIFF_NO_COLOR` in the environment.
 
 ## Build
@@ -119,7 +132,7 @@ Rename pairs are grouped by directory, and within each directory form a transfer
 cargo build --release
 ```
 
-The release profile is tuned for a small binary (LTO, `opt-level = "z"`, stripped, etc).
+The release profile is tuned for a small binary (`lto = true`, `opt-level = "z"`, stripped, etc).
 
 ## Testing
 
