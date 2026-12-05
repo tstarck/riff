@@ -2,6 +2,8 @@
 name = "riff"
 version = "0.1.0"
 edition = "2024"
+description = "A powerful and safe file batch renamer"
+license = "MIT"
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }

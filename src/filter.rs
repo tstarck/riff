@@ -1,0 +1,1002 @@
+//! Applying a parsed filter program to a list of entries (M2).
+//!
+//! Steps run left to right over each entry's *current* name: a `for` scope,
+//! when present, gates the step on the entry's current base-relative path
+//! (dir + current name — preceding steps may have changed the name, and
+//! scopes are re-evaluated against the evolving path, as the legacy
+//! re-evaluated its regexes against the evolving name).
+//!
+//! Counters (D2): each `insert` numbers exactly the entries it applied to,
+//! in scan order, starting at 1 — unscoped filters number the full list,
+//! scoped filters only their matches. Every `#` run in TEXT is replaced by
+//! the counter string (one increment per entry, all runs share the value).
+//!
+//! A filter result whose name part contains a path separator is an error
+//! (renames never cross directory boundaries, §9.1). The final name passes
+//! the hygiene pass: trimmed, with warnings for trimmed/odd/double
+//! whitespace; NUL, newline and empty-after-trim are errors.
+
+use std::collections::BTreeMap;
+
+use crate::counter::{CounterError, Fmt};
+use crate::dsl::{Program, Re, Scope, Step};
+use crate::name::{self, Hygiene, NameError};
+use crate::order::Pair;
+use crate::scan::Entry;
+use unicode_normalization::UnicodeNormalization;
+
+#[derive(Debug)]
+pub enum FilterError {
+    /// A filter or scope regex failed to compile.
+    Regex {
+        what: String,
+        pattern: String,
+        source: regex::Error,
+    },
+    /// A `for` glob failed to compile.
+    Glob {
+        pattern: String,
+        source: globset::Error,
+    },
+    /// An `update` replacement references a group the pattern lacks. The
+    /// regex crate would substitute an empty string for it (silent data
+    /// loss), so it is a plan-time error instead.
+    Repl {
+        filter: &'static str,
+        repl: String,
+        detail: String,
+    },
+    /// A counter value could not be formatted (roman out of range).
+    Counter { rel: String, source: CounterError },
+    /// A final dst name failed the hygiene pass.
+    Name { rel: String, source: NameError },
+    /// A filter produced a name containing `/`.
+    PathSeparator { rel: String, dst: String },
+}
+
+impl std::fmt::Display for FilterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FilterError::Regex {
+                what,
+                pattern,
+                source,
+            } => write!(f, "{what} {pattern:?}: {source}"),
+            FilterError::Glob { pattern, source } => {
+                write!(f, "glob pattern {pattern:?}: {source}")
+            }
+            FilterError::Repl {
+                filter,
+                repl,
+                detail,
+            } => {
+                write!(f, "{filter} replacement {repl:?}: {detail}")
+            }
+            FilterError::Counter { rel, source } => write!(f, "{rel}: {source}"),
+            FilterError::Name { rel, source } => write!(f, "{rel}: {source}"),
+            FilterError::PathSeparator { rel, dst } => write!(
+                f,
+                "{rel}: filter result {dst:?} contains a path separator; \
+                 renames stay within one directory"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FilterError {}
+
+/// One entry's result: the on-disk source path and the final name (same
+/// directory).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renamed {
+    /// Base-relative source path (on-disk form), e.g. `docs/a.jpg`.
+    pub rel: String,
+    /// Final name within the same directory (normalized: trimmed, no NUL/
+    /// newline, non-empty).
+    pub dst: String,
+    /// Hygiene diagnostics for `dst`.
+    pub hygiene: Hygiene,
+}
+
+impl Renamed {
+    pub fn src_name(&self) -> &str {
+        self.rel
+            .rsplit_once('/')
+            .map(|(_, n)| n)
+            .unwrap_or(&self.rel)
+    }
+
+    /// True when the filters changed the name.
+    pub fn changed(&self) -> bool {
+        self.dst != self.src_name()
+    }
+}
+
+pub struct Filtered {
+    /// One result per entry, in entry (scan) order.
+    pub results: Vec<Renamed>,
+    /// dir (base-relative, `""` = base) → (src name, dst name) for the
+    /// changed entries only, in entry order. Feeds `order::order`.
+    /// Grouped for `order::order`; `main` regroups with per-req context,
+    /// so this is read by the filter tests, not the binary.
+    #[allow(dead_code)]
+    pub by_dir: BTreeMap<String, Vec<Pair>>,
+    /// Hygiene warnings (names that were trimmed or contain odd/double
+    /// whitespace), in entry order.
+    pub warnings: Vec<String>,
+}
+
+/// A `for` scope compiled to a matcher over the base-relative path.
+enum ScopeM {
+    Re(regex::Regex),
+    Glob(globset::GlobMatcher),
+}
+
+impl ScopeM {
+    fn matches(&self, rel: &str) -> bool {
+        match self {
+            ScopeM::Re(re) => re.is_match(rel),
+            ScopeM::Glob(g) => g.is_match(rel),
+        }
+    }
+}
+
+/// One step with its scope compiled; `Op` holds the mutable state (the
+/// insert counter index) separately so the scope is uniformly accessible.
+struct Compiled {
+    scope: Option<ScopeM>,
+    op: Op,
+}
+
+enum Op {
+    Insert {
+        text: String,
+        pos: Option<i64>,
+        fmt: Fmt,
+        /// 0-based index into the entries this insert has applied to.
+        idx: usize,
+    },
+    Cut {
+        start: i64,
+        len: usize,
+    },
+    Update {
+        re: regex::Regex,
+        repl: String,
+    },
+    Delete {
+        re: regex::Regex,
+    },
+    Lower,
+    Upper,
+    Title {
+        per_word: bool,
+    },
+    Squash,
+}
+
+fn compile_re(re: &Re, ignore_case: bool, what: &'static str) -> Result<regex::Regex, FilterError> {
+    regex::RegexBuilder::new(&re.pat)
+        .case_insensitive(ignore_case || re.inline_ci)
+        .build()
+        .map_err(|source| FilterError::Regex {
+            what: what.to_string(),
+            pattern: re.pat.clone(),
+            source,
+        })
+}
+
+fn compile_scope(scope: &Scope, ignore_case: bool) -> Result<ScopeM, FilterError> {
+    match scope {
+        Scope::Re(re) => Ok(ScopeM::Re(compile_re(re, ignore_case, "scope pattern")?)),
+        Scope::Glob(pat) => {
+            // `*` and `?` do not cross `/`; only `**` does. (globset's
+            // default lets `*` cross separators, which would make `for
+            // *.jpg` match `docs/a.jpg` and break the §7 contract that a
+            // scope matches the base-relative path.)
+            let g = globset::GlobBuilder::new(pat)
+                .case_insensitive(ignore_case)
+                .literal_separator(true)
+                .build()
+                .map_err(|source| FilterError::Glob {
+                    pattern: pat.clone(),
+                    source,
+                })?;
+            Ok(ScopeM::Glob(g.compile_matcher()))
+        }
+    }
+}
+
+/// Reject `update` replacement strings that reference a missing group.
+/// Unbraced refs greedily consume `[A-Za-z0-9_]+`: `$1a` is the group
+/// *named* `1a`, `$1` is index 1, `$0` is the whole match, `$$` a literal
+/// dollar.
+fn validate_repl(re: &regex::Regex, repl: &str, filter: &'static str) -> Result<(), FilterError> {
+    let max_group = re.captures_len() - 1; // group 0 = whole match
+    let names: Vec<&str> = re.capture_names().flatten().collect();
+    let err = |detail: String| FilterError::Repl {
+        filter,
+        repl: repl.to_string(),
+        detail,
+    };
+    let b = repl.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'$' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= b.len() {
+            break; // bare trailing `$`
+        }
+        if b[i] == b'$' {
+            i += 1; // `$$` → literal
+            continue;
+        }
+        let start = i;
+        if b[i] == b'{' {
+            i += 1;
+            while i < b.len() && b[i] != b'}' {
+                i += 1;
+            }
+            if i >= b.len() {
+                break; // unclosed `${` — the crate treats it as literal
+            }
+            let name = &repl[start + 1..i];
+            i += 1;
+            if let Ok(n) = name.parse::<usize>() {
+                if n > max_group {
+                    return Err(err(format!(
+                        "references group {n}, but the pattern has {max_group} group(s)"
+                    )));
+                }
+            } else if !names.contains(&name) {
+                return Err(err(format!(
+                    "references unknown group name {name:?} (named groups: {})",
+                    names.join(", ")
+                )));
+            }
+        } else if b[i].is_ascii_alphanumeric() || b[i] == b'_' {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let token = &repl[start..i];
+            if let Ok(n) = token.parse::<usize>() {
+                if n > max_group {
+                    return Err(err(format!(
+                        "references group {n}, but the pattern has {max_group} group(s)"
+                    )));
+                }
+            } else if !names.contains(&token) {
+                return Err(err(format!(
+                    "references unknown group name {token:?} (named groups: {})",
+                    names.join(", ")
+                )));
+            }
+        }
+        // `$` before anything else: literal.
+    }
+    Ok(())
+}
+
+/// Replace every `#` run in `text` with `value` (all runs get the same
+/// value — D2: the legacy "only the last run" trap is gone).
+fn counter_text(text: &str, value: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(idx) = rest.find('#') {
+        out.push_str(&rest[..idx]);
+        out.push_str(value);
+        rest = &rest[idx + 1..];
+        let consumed = rest.bytes().take_while(|&b| b == b'#').count();
+        rest = &rest[consumed..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Insert `text` at char offset `pos` (negative counts from the end;
+/// out-of-range clamps). `None` appends.
+fn insert_at_char(name: &mut String, pos: Option<i64>, text: &str) {
+    let n = name.chars().count() as i64;
+    let at = match pos {
+        None => n,
+        Some(p) => {
+            let p = if p < 0 { n + p } else { p };
+            p.clamp(0, n)
+        }
+    } as usize;
+    let mut chars = name.chars();
+    let head: String = chars.by_ref().take(at).collect();
+    let tail: String = chars.collect();
+    name.clear();
+    name.push_str(&head);
+    name.push_str(text);
+    name.push_str(&tail);
+}
+
+/// Remove chars `s..e` (clamped by the caller).
+fn remove_char_range(name: &mut String, s: usize, e: usize) {
+    let mut chars = name.chars();
+    let head: String = chars.by_ref().take(s).collect();
+    for _ in 0..(e - s) {
+        chars.next();
+    }
+    let tail: String = chars.collect();
+    name.clear();
+    name.push_str(&head);
+    name.push_str(&tail);
+}
+
+/// Legacy `tc=f`: ucfirst + capitalize the word char after every
+/// separator (`\s _ , : ; - ( ) [ ]`).
+fn title_after_sep(name: &str, sep_re: &regex::Regex) -> String {
+    let mut chars = name.chars();
+    let first = match chars.next() {
+        Some(c) => c.to_uppercase().collect::<String>(),
+        None => return String::new(),
+    };
+    let mut out = first;
+    out.extend(chars);
+    sep_re
+        .replace_all(&out, |caps: &regex::Captures| {
+            format!("{}{}", &caps[1], caps[2].to_uppercase())
+        })
+        .into_owned()
+}
+
+/// Legacy `tc=c`: capitalize the first char of each word only.
+fn title_words(name: &str, word_re: &regex::Regex) -> String {
+    word_re
+        .replace_all(name, |caps: &regex::Captures| {
+            let w = &caps[0];
+            let mut ch = w.chars();
+            let f = ch
+                .next()
+                .map(|c| c.to_uppercase().collect::<String>())
+                .unwrap_or_default();
+            let r: String = ch.collect();
+            format!("{f}{r}")
+        })
+        .into_owned()
+}
+
+/// Curated mappings for Latin chars with no canonical decomposition (the
+/// rest are handled by NFD → strip-Mn; see `decompose_strip`).
+fn translit(c: char) -> Option<&'static str> {
+    Some(match c {
+        'ß' => "ss",
+        'Æ' => "AE",
+        'æ' => "ae",
+        'Œ' => "OE",
+        'œ' => "oe",
+        'ð' => "d",
+        'Ð' => "D",
+        'þ' => "th",
+        'Þ' => "TH",
+        'ı' => "i",
+        'ø' => "o",
+        'Ø' => "O",
+        'ſ' => "s",
+        'ƒ' => "f",
+        'Ƒ' => "F",
+        _ => return None,
+    })
+}
+
+/// NFD → drop combining marks (Mn) → keep the bases. Some only when at
+/// least one mark was stripped *and* every base is Latin — otherwise the
+/// char is returned unchanged (non-Latin scripts stay untouched, and
+/// sequences like Hangul jamo have no Mn to strip).
+fn decompose_strip(c: char) -> Option<String> {
+    let dec: Vec<char> = c.nfd().collect();
+    if dec.len() <= 1 {
+        return None;
+    }
+    let bases: Vec<char> = dec
+        .iter()
+        .copied()
+        .filter(|ch| !is_combining_mark(*ch))
+        .collect();
+    if bases.len() == dec.len() || bases.iter().any(|ch| !is_latin(*ch)) {
+        return None;
+    }
+    // NFC after stripping is an identity (no combining chars remain), so
+    // the bases alone are the normal form.
+    Some(bases.iter().collect())
+}
+
+/// True for the Mn (combining mark) characters that can appear in an NFD
+/// decomposition. std has no general-category query on `char`; the NFD of a
+/// character whose base is Latin only ever yields marks from these four
+/// blocks (Diacritical Marks + its Extended/Supplement/Symbols ranges).
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+    )
+}
+
+fn is_latin(c: char) -> bool {
+    matches!(
+        c,
+        'A'..='Z'
+            | 'a'..='z'
+            | '\u{00C0}'..='\u{00FF}' // Latin-1 Supplement
+            | '\u{0100}'..='\u{017F}' // Latin Ext-A
+            | '\u{0180}'..='\u{024F}' // Latin Ext-B
+    )
+}
+
+/// Full ASCII transliteration of Latin scripts (replaces legacy `j`):
+/// curated table first, then NFD → strip-Mn for the rest; everything else
+/// (including all non-Latin scripts) passes through unchanged.
+fn squash(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if let Some(rep) = translit(c) {
+            out.push_str(rep);
+        } else if let Some(base) = decompose_strip(c) {
+            out.push_str(&base);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Run the program over `entries` (already in scan order) and produce the
+/// per-entry results plus per-directory pairs for the ordering engine.
+pub fn apply(
+    program: &Program,
+    entries: &[Entry],
+    ignore_case: bool,
+) -> Result<Filtered, FilterError> {
+    let mut steps: Vec<Compiled> = Vec::with_capacity(program.steps.len());
+    for st in &program.steps {
+        let (op, scope) = match st {
+            Step::Insert {
+                text,
+                pos,
+                pad,
+                ord,
+                roman,
+                from,
+                scope,
+            } => (
+                Op::Insert {
+                    text: text.clone(),
+                    pos: *pos,
+                    fmt: Fmt {
+                        pad: *pad,
+                        ord: *ord,
+                        roman: *roman,
+                        from: *from,
+                    },
+                    idx: 0,
+                },
+                scope.as_ref(),
+            ),
+            Step::Cut { start, len, scope } => (
+                Op::Cut {
+                    start: *start,
+                    len: *len as usize,
+                },
+                scope.as_ref(),
+            ),
+            Step::Update { re, repl, scope } => {
+                let re = compile_re(re, ignore_case, "update pattern")?;
+                validate_repl(&re, repl, "update")?;
+                (
+                    Op::Update {
+                        re,
+                        repl: repl.clone(),
+                    },
+                    scope.as_ref(),
+                )
+            }
+            Step::Delete { re, scope } => (
+                Op::Delete {
+                    re: compile_re(re, ignore_case, "delete pattern")?,
+                },
+                scope.as_ref(),
+            ),
+            Step::Lower { scope } => (Op::Lower, scope.as_ref()),
+            Step::Upper { scope } => (Op::Upper, scope.as_ref()),
+            Step::Title { per_word, scope } => (
+                Op::Title {
+                    per_word: *per_word,
+                },
+                scope.as_ref(),
+            ),
+            Step::Squash { scope } => (Op::Squash, scope.as_ref()),
+        };
+        steps.push(Compiled {
+            scope: scope.map(|s| compile_scope(s, ignore_case)).transpose()?,
+            op,
+        });
+    }
+
+    let sep_re = regex::Regex::new(r"([\s_,:;()\[\]-])(\w)").expect("static regex compiles");
+    let word_re = regex::Regex::new(r"\w+").expect("static regex compiles");
+
+    let mut results: Vec<Renamed> = Vec::with_capacity(entries.len());
+    let mut by_dir: BTreeMap<String, Vec<Pair>> = BTreeMap::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    for entry in entries {
+        let rel = entry.rel.clone();
+        let dir = entry.dir().to_string();
+        let mut name = entry.name().to_string();
+
+        for step in steps.iter_mut() {
+            // Scope is evaluated against the *current* path: preceding
+            // steps may have changed the name part.
+            let rel_path: String = if dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{dir}/{name}")
+            };
+            let scope_ok = match &step.scope {
+                None => true,
+                Some(s) => s.matches(&rel_path),
+            };
+            if !scope_ok {
+                continue;
+            }
+            match &mut step.op {
+                Op::Insert {
+                    text,
+                    pos,
+                    fmt,
+                    idx,
+                } => {
+                    let value = fmt.format(*idx).map_err(|source| FilterError::Counter {
+                        rel: rel.clone(),
+                        source,
+                    })?;
+                    *idx += 1;
+                    let replacement = counter_text(text, &value);
+                    insert_at_char(&mut name, *pos, &replacement);
+                }
+                Op::Cut { start, len } => {
+                    let n = name.chars().count() as i64;
+                    let s = if *start < 0 { n + *start } else { *start }.clamp(0, n);
+                    let e = (s + *len as i64).min(n);
+                    if s < e {
+                        remove_char_range(&mut name, s as usize, e as usize);
+                    }
+                }
+                Op::Update { re, repl } => {
+                    name = re.replace_all(&name, repl.as_str()).into_owned();
+                }
+                Op::Delete { re } => {
+                    name = re.replace_all(&name, "").into_owned();
+                }
+                Op::Lower => name = name.to_lowercase(),
+                Op::Upper => name = name.to_uppercase(),
+                Op::Title { per_word } => {
+                    name = if *per_word {
+                        title_words(&name, &word_re)
+                    } else {
+                        title_after_sep(&name, &sep_re)
+                    };
+                }
+                Op::Squash => name = squash(&name),
+            }
+        }
+
+        let (dst, hygiene) = name::normalize(&name).map_err(|source| FilterError::Name {
+            rel: rel.clone(),
+            source,
+        })?;
+        if dst.contains('/') {
+            return Err(FilterError::PathSeparator { rel, dst });
+        }
+        if let Some(w) = name::describe(hygiene, &dst) {
+            warnings.push(format!("{rel}: {w}"));
+        }
+        let renamed = Renamed { rel, dst, hygiene };
+        if renamed.changed() {
+            by_dir
+                .entry(dir)
+                .or_default()
+                .push(Pair::new(entry.name(), renamed.dst.clone()));
+        }
+        results.push(renamed);
+    }
+
+    Ok(Filtered {
+        results,
+        by_dir,
+        warnings,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsl;
+
+    fn entries(names: &[&str]) -> Vec<Entry> {
+        names.iter().map(|n| Entry { rel: n.to_string() }).collect()
+    }
+
+    fn run(tokens: &[&str], names: &[&str]) -> Result<Filtered, FilterError> {
+        let tokens: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
+        let prog = dsl::parse(&tokens).expect("dsl parses");
+        apply(&prog, &entries(names), false)
+    }
+
+    fn dsts(f: &Filtered) -> Vec<&str> {
+        f.results.iter().map(|r| r.dst.as_str()).collect()
+    }
+
+    // ---- insert ----
+
+    #[test]
+    fn insert_appends_by_default() {
+        let f = run(&["insert", "-x"], &["a.txt"]).unwrap();
+        assert_eq!(dsts(&f), vec!["a.txt-x"]);
+    }
+
+    #[test]
+    fn insert_at_position() {
+        let f = run(&["insert", "XX", "@1"], &["abcd"]).unwrap();
+        assert_eq!(dsts(&f), vec!["aXXbcd"]);
+    }
+
+    #[test]
+    fn insert_negative_position_counts_from_end() {
+        let f = run(&["insert", "X", "@-1"], &["abcd"]).unwrap();
+        assert_eq!(dsts(&f), vec!["abcXd"]);
+    }
+
+    #[test]
+    fn insert_past_end_appends() {
+        let f = run(&["insert", "X", "@50"], &["ab"]).unwrap();
+        assert_eq!(dsts(&f), vec!["abX"]);
+    }
+
+    #[test]
+    fn insert_beyond_front_clamps_to_start() {
+        let f = run(&["insert", "X", "@-50"], &["ab"]).unwrap();
+        assert_eq!(dsts(&f), vec!["Xab"]);
+    }
+
+    #[test]
+    fn insert_every_hash_run_gets_the_counter() {
+        // `##` is one run → one counter value (legacy "last run only" gone).
+        let f = run(&["insert", "pic-##", "@0"], &["a", "b"]).unwrap();
+        assert_eq!(dsts(&f), vec!["pic-1a", "pic-2b"]);
+        // two separate runs → the same value in both
+        let f = run(&["insert", "#-#", "@0"], &["a"]).unwrap();
+        assert_eq!(dsts(&f), vec!["1-1a"]);
+    }
+
+    #[test]
+    fn insert_counter_modifiers() {
+        let f = run(&["insert", "#", "@0", "pad:3"], &["a", "b"]).unwrap();
+        assert_eq!(dsts(&f), vec!["001a", "002b"]);
+        let f = run(
+            &["insert", "#", "@0", "ord", "from:1"],
+            &["a", "b", "c", "d", "e"],
+        )
+        .unwrap();
+        assert_eq!(dsts(&f), vec!["1sta", "2ndb", "3rdc", "4thd", "5the"]);
+        let f = run(&["insert", "#", "@0", "roman"], &["a", "b", "c"]).unwrap();
+        assert_eq!(dsts(&f), vec!["ia", "iib", "iiic"]);
+    }
+
+    #[test]
+    fn insert_roman_out_of_range_is_an_error() {
+        let f = run(&["insert", "#", "@0", "roman", "from:5000"], &["a"]);
+        assert!(matches!(f, Err(FilterError::Counter { .. })));
+    }
+
+    #[test]
+    fn insert_counter_is_per_step() {
+        // Two inserts each keep their own counter.
+        let f = run(&["insert", "#", "@0", "insert", "#", "@0"], &["a", "b"]).unwrap();
+        assert_eq!(dsts(&f), vec!["11a", "22b"]);
+    }
+
+    // ---- cut ----
+
+    #[test]
+    fn cut_basic() {
+        let f = run(&["cut", "1", "2"], &["abcdef"]).unwrap();
+        assert_eq!(dsts(&f), vec!["adef"]);
+    }
+
+    #[test]
+    fn cut_clamps_to_name() {
+        // start past the end: nothing to cut → silent no-op
+        let f = run(&["cut", "99", "5"], &["abc"]).unwrap();
+        assert_eq!(dsts(&f), vec!["abc"]);
+        // len runs past the end
+        let f = run(&["cut", "1", "99"], &["abcdef"]).unwrap();
+        assert_eq!(dsts(&f), vec!["a"]);
+        // negative start counts from the end (start=-2 → offset 4 → 'e')
+        let f = run(&["cut", "-2", "1"], &["abcdef"]).unwrap();
+        assert_eq!(dsts(&f), vec!["abcdf"]);
+        // negative start beyond the front clamps to 0
+        let f = run(&["cut", "-99", "1"], &["abcdef"]).unwrap();
+        assert_eq!(dsts(&f), vec!["bcdef"]);
+    }
+
+    // ---- update / delete ----
+
+    #[test]
+    fn update_backrefs() {
+        let f = run(&["update", "/(\\d+)(\\d+)/", "$2-$1"], &["a12b34c"]).unwrap();
+        assert_eq!(dsts(&f), vec!["a2-1b4-3c"]);
+    }
+
+    #[test]
+    fn update_case_insensitive_flag() {
+        let f = run(&["update", "/A/i", "z"], &["aA"]).unwrap();
+        assert_eq!(dsts(&f), vec!["zz"]);
+    }
+
+    #[test]
+    fn update_bad_group_ref_is_an_error() {
+        let f = run(&["update", "/(\\d+)/", "$5"], &["a1"]);
+        assert!(matches!(f, Err(FilterError::Repl { .. })));
+        let f = run(&["update", "/(?<x>\\d+)/", "${nope}"], &["a1"]);
+        assert!(matches!(f, Err(FilterError::Repl { .. })));
+    }
+
+    #[test]
+    fn update_valid_refs_pass() {
+        // $0 = whole match, $1 = group 1, named group
+        let f = run(&["update", "/(\\d+)/", "$0|$1"], &["a1"]).unwrap();
+        assert_eq!(dsts(&f), vec!["a1|1"]);
+        let f = run(&["update", "/(?<n>\\d+)/", "${n}!"], &["a1"]).unwrap();
+        assert_eq!(dsts(&f), vec!["a1!"]);
+    }
+
+    #[test]
+    fn delete_all_matches() {
+        let f = run(&["delete", "/-copy\\d+/"], &["a-copy2.txt", "b.txt"]).unwrap();
+        assert_eq!(dsts(&f), vec!["a.txt", "b.txt"]);
+    }
+
+    // ---- case filters ----
+
+    #[test]
+    fn lower_upper_unicode() {
+        let f = run(&["lowercase"], &["Straße.TXT"]).unwrap();
+        assert_eq!(dsts(&f), vec!["straße.txt"]);
+        // std maps ß → "SS" (Unicode case mapping, on the allow-list)
+        let f = run(&["uppercase"], &["straße"]).unwrap();
+        assert_eq!(dsts(&f), vec!["STRASSE"]);
+    }
+
+    #[test]
+    fn titlecase_after_separator_default() {
+        let f = run(&["titlecase"], &["hello world_foo-bar (x)"]).unwrap();
+        assert_eq!(dsts(&f), vec!["Hello World_Foo-Bar (X)"]);
+    }
+
+    #[test]
+    fn titlecase_per_word_only() {
+        // `\w` includes `_`, so `world_foo` is one word (as in legacy Perl)
+        let f = run(&["titlecase", "c"], &["hello world_foo"]).unwrap();
+        assert_eq!(dsts(&f), vec!["Hello World_foo"]);
+    }
+
+    // ---- squash ----
+
+    #[test]
+    fn squash_table_and_decomposition() {
+        let f = run(&["squash"], &["straße"]).unwrap();
+        assert_eq!(dsts(&f), vec!["strasse"]);
+    }
+
+    #[test]
+    fn squash_diacritics() {
+        let f = run(&["squash"], &["café-naïve-ñoño-ångström"]).unwrap();
+        assert_eq!(dsts(&f), vec!["cafe-naive-nono-angstrom"]);
+    }
+
+    #[test]
+    fn squash_table_entries() {
+        let f = run(&["squash"], &["ÆøŒæþðſı"]).unwrap();
+        assert_eq!(dsts(&f), vec!["AEoOEaethdsi"]);
+    }
+
+    #[test]
+    fn squash_non_latin_unchanged() {
+        let f = run(&["squash"], &["ファイル-각-ह"]).unwrap();
+        assert_eq!(dsts(&f), vec!["ファイル-각-ह"]);
+        // mixed: Latin part squashed, CJK part untouched
+        let f = run(&["squash"], &["é文件"]).unwrap();
+        assert_eq!(dsts(&f), vec!["e文件"]);
+    }
+
+    #[test]
+    fn squash_canonical_decomposition() {
+        // ǎ/ě have canonical decompositions (base + caron) → "ae"
+        let f = run(&["squash"], &["ǎě"]).unwrap();
+        assert_eq!(dsts(&f), vec!["ae"]);
+        // ǆ (U+01C6) has only a *compatibility* decomposition → NFD leaves
+        // it intact → unchanged
+        let f = run(&["squash"], &["ǆ"]).unwrap();
+        assert_eq!(dsts(&f), vec!["ǆ"]);
+    }
+
+    // ---- scopes ----
+
+    #[test]
+    fn glob_scope_does_not_cross_slashes() {
+        let f = run(
+            &["for", "*.jpg", "insert", "x", "@0"],
+            &["a.jpg", "docs/b.jpg", "c.txt"],
+        )
+        .unwrap();
+        assert_eq!(dsts(&f), vec!["xa.jpg", "b.jpg", "c.txt"]);
+    }
+
+    #[test]
+    fn glob_scope_starstar_crosses() {
+        let f = run(
+            &["for", "**/*.jpg", "insert", "x", "@0"],
+            &["a.jpg", "docs/b.jpg"],
+        )
+        .unwrap();
+        assert_eq!(dsts(&f), vec!["xa.jpg", "xb.jpg"]);
+    }
+
+    #[test]
+    fn regex_scope_matches_full_path() {
+        let f = run(&["for", "/docs/", "uppercase"], &["docs/a.jpg", "b.jpg"]).unwrap();
+        assert_eq!(dsts(&f), vec!["A.JPG", "b.jpg"]);
+    }
+
+    #[test]
+    fn scope_counter_is_local() {
+        // The counter numbers only the files the scoped filter applies to.
+        let f = run(
+            &["for", "*.jpg", "insert", "#", "@0"],
+            &["a.jpg", "b.txt", "c.jpg", "d.txt"],
+        )
+        .unwrap();
+        assert_eq!(dsts(&f), vec!["1a.jpg", "b.txt", "2c.jpg", "d.txt"]);
+    }
+
+    #[test]
+    fn scope_tracks_evolving_name() {
+        // update changes the name before the scoped filter runs: the scope
+        // sees the new name (legacy re-evaluated against the evolving name).
+        let f = run(
+            &[
+                "update", "/old/", "new", "for", "/new/", "insert", "!", "@0",
+            ],
+            &["old-file", "new-file", "other"],
+        )
+        .unwrap();
+        assert_eq!(dsts(&f), vec!["!new-file", "!new-file", "other"]);
+    }
+
+    #[test]
+    fn scope_bind_is_single_filter() {
+        // `for` binds only the next filter; the second is unscoped.
+        let f = run(
+            &["for", "*.txt", "uppercase", "insert", "Z", "@0"],
+            &["a.txt", "b.jpg"],
+        )
+        .unwrap();
+        assert_eq!(dsts(&f), vec!["ZA.TXT", "Zb.jpg"]);
+    }
+
+    #[test]
+    fn ignore_case_applies_to_scopes_and_regexes() {
+        let tokens: Vec<String> = vec!["for".into(), "*.JPG".into(), "uppercase".into()];
+        let prog = dsl::parse(&tokens).unwrap();
+        let f = apply(&prog, &entries(&["a.jpg", "b.png"]), true).unwrap();
+        assert_eq!(dsts(&f), vec!["A.JPG", "b.png"]);
+    }
+
+    // ---- validation ----
+
+    #[test]
+    fn path_separator_in_result_is_an_error() {
+        let f = run(&["insert", "a/b", "@0"], &["x"]);
+        assert!(matches!(f, Err(FilterError::PathSeparator { .. })));
+    }
+
+    #[test]
+    fn empty_result_is_an_error() {
+        let f = run(&["delete", "/./"], &["x"]);
+        assert!(matches!(
+            f,
+            Err(FilterError::Name {
+                source: NameError::Empty,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn hygiene_warnings_collected() {
+        // insert trailing space → trimmed + warned
+        let f = run(&["insert", " ", "@0"], &["a", "b"]).unwrap();
+        assert_eq!(dsts(&f), vec!["a", "b"]);
+        assert_eq!(f.warnings.len(), 2);
+        assert!(f.warnings[0].starts_with("a: name "));
+        // no-change results are still reported (dst == src after trim)
+        assert!(!f.results[0].changed());
+    }
+
+    #[test]
+    fn newline_in_result_is_an_error() {
+        // a real newline in the replacement (a literal `\n` token is two
+        // characters and produces no error)
+        let tokens: Vec<String> = vec!["update".into(), "/a/".into(), "\n".into()];
+        let prog = dsl::parse(&tokens).unwrap();
+        let f = apply(&prog, &entries(&["a"]), false);
+        assert!(matches!(
+            f,
+            Err(FilterError::Name {
+                source: NameError::Newline,
+                ..
+            })
+        ));
+    }
+
+    // ---- output shape ----
+
+    #[test]
+    fn by_dir_groups_and_drops_identities() {
+        // Unscoped filter: every entry changes, grouped by directory.
+        let f = run(&["insert", "x", "@0"], &["a.jpg", "docs/b.jpg", "c.txt"]).unwrap();
+        let root: Vec<_> = f
+            .by_dir
+            .get("")
+            .unwrap()
+            .iter()
+            .map(|p| (p.src.as_str(), p.dst.as_str()))
+            .collect();
+        assert_eq!(root, vec![("a.jpg", "xa.jpg"), ("c.txt", "xc.txt")]);
+        let docs: Vec<_> = f
+            .by_dir
+            .get("docs")
+            .unwrap()
+            .iter()
+            .map(|p| (p.src.as_str(), p.dst.as_str()))
+            .collect();
+        assert_eq!(docs, vec![("b.jpg", "xb.jpg")]);
+        assert_eq!(f.results.len(), 3);
+
+        // Scoped: the glob doesn't cross `/`, so docs/b.jpg is unchanged —
+        // kept in results, dropped from by_dir.
+        let f = run(
+            &["for", "*.jpg", "insert", "x", "@0"],
+            &["a.jpg", "docs/b.jpg", "c.txt"],
+        )
+        .unwrap();
+        assert!(!f.by_dir.contains_key("docs"));
+        let root: Vec<_> = f
+            .by_dir
+            .get("")
+            .unwrap()
+            .iter()
+            .map(|p| (p.src.as_str(), p.dst.as_str()))
+            .collect();
+        assert_eq!(root, vec![("a.jpg", "xa.jpg")]);
+        assert_eq!(f.results.len(), 3);
+        assert!(!f.results[2].changed());
+    }
+
+    #[test]
+    fn step_order_matters() {
+        // lowercase then insert: insert sees the lowercased name length
+        let f = run(&["lowercase", "insert", "!", "@0"], &["ABC"]).unwrap();
+        assert_eq!(dsts(&f), vec!["!abc"]);
+    }
+}
