@@ -1,11 +1,3 @@
-//! riff — a collision-safe mass file renamer.
-//!
-//! Orchestration: scan → filter → validate → order → act. Exit codes:
-//! 0 success · 1 validation/operation error · 2 usage error (bad CLI, bad
-//! DSL token, bad plan file) · 130 Ctrl-C (SIGINT's default disposition
-//! already reports 130; partial state is handled by the kept plan file +
-//! idempotent replay classification, §9.4).
-
 mod cli;
 mod counter;
 mod dsl;
@@ -20,10 +12,11 @@ mod scan;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 /// Validation/operation failure (exit 1) or usage failure (exit 2: bad
-/// DSL token, bad plan file, no editor).
+/// DSL token, bad plan file, bad CLI combination).
 #[derive(Debug)]
 enum MainError {
     Failure(String),
@@ -70,7 +63,6 @@ fn run() -> i32 {
 fn dispatch(cli: &cli::Cli, out: &output::Out) -> Result<(), MainError> {
     match &cli.cmd {
         cli::Cmd::Plan(p) => cmd_plan(cli, out, p),
-        cli::Cmd::Edit(e) => cmd_edit(cli, out, e),
         cli::Cmd::Apply(a) => cmd_apply(cli, out, a),
         cli::Cmd::Exec(x) => cmd_exec(cli, out, x),
     }
@@ -127,7 +119,7 @@ fn show_dir(dir: &str) -> &str {
     if dir.is_empty() { "(base dir)" } else { dir }
 }
 
-/// The result of the scan-based pipeline (plan/edit/exec).
+/// The result of the scan pipeline
 struct ScanOutcome {
     /// Scan base: CWD (§11).
     base: PathBuf,
@@ -397,8 +389,19 @@ fn req_from_renamed(r: &filter::Renamed) -> Req {
     Req::new(r.rel.clone(), relp(dir, &r.dst), None)
 }
 
-/// `plan`: pipeline → validate → write plan file
+/// plan: pipeline → validate → write plan file → exec editor
 fn cmd_plan(cli: &cli::Cli, out: &output::Out, p: &cli::Plan) -> Result<(), MainError> {
+    if p.prune_missing || p.prune_same {
+        return cmd_prune(cli, out, p);
+    }
+
+    // TODO This should not error; the -n should be harmless even if useless
+    if p.dry_run {
+        return Err(MainError::usage(
+            "-n only applies to prune mode (plan --prune-missing -n)",
+        ));
+    }
+
     let so = pipeline(cli, out, &p.scan, &p.filters.filters)?;
     let reqs: Vec<Req> = so
         .filtered
@@ -417,19 +420,35 @@ fn cmd_plan(cli: &cli::Cli, out: &output::Out, p: &cli::Plan) -> Result<(), Main
         cli.global.force,
         &so.plan_path,
     )?;
-    let mut pf = planfile::PlanFile::new(
-        so.plan_path
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_default(),
-    );
+    let base_dir = so
+        .plan_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+    let mut pf = planfile::PlanFile::new(base_dir);
     for r in &reqs {
         pf.push_pair(&r.src, &r.dst);
     }
+    let editor = if p.edit {
+        match resolve_editor() {
+            Some(e) => Some(e),
+            None => {
+                out.warn(
+                    "no editor found; continuing as a plain plan",
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     ensure_writable(&so.plan_path, cli.global.force)?;
     std::fs::write(&so.plan_path, pf.render()).map_err(|e| {
         MainError::fail(format!("writing plan file {}: {e}", so.plan_path.display()))
     })?;
+    if let Some(editor) = editor {
+        exec_editor(out, &editor, &so.plan_path);
+    }
 
     if out.level() >= 2 {
         for (i, r) in reqs.iter().enumerate() {
@@ -453,9 +472,8 @@ fn cmd_plan(cli: &cli::Cli, out: &output::Out, p: &cli::Plan) -> Result<(), Main
     Ok(())
 }
 
-/// Open the plan file in $VISUAL or $EDITOR; Usage (exit 2) if neither.
-fn run_editor(path: &Path) -> Result<(), MainError> {
-    let editor = std::env::var("VISUAL")
+fn resolve_editor() -> Option<String> {
+    std::env::var("VISUAL")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
@@ -463,71 +481,58 @@ fn run_editor(path: &Path) -> Result<(), MainError> {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
         })
-        .ok_or_else(|| MainError::usage("no editor configured (set $VISUAL or $EDITOR)"))?;
+}
+
+/// Replace current process with an editor, or warn and return if editor cannot
+/// be spawned
+fn exec_editor(out: &output::Out, editor: &str, path: &Path) {
     let mut it = editor.split_whitespace();
-    let prog = it.next().unwrap_or(&editor);
+    let prog = it.next().unwrap_or(editor);
     let mut cmd = std::process::Command::new(prog);
     for a in it {
         cmd.arg(a);
     }
     cmd.arg(path);
-    let status = cmd
-        .status()
-        .map_err(|e| MainError::fail(format!("running editor {prog}: {e}")))?;
-    if !status.success() {
-        return Err(MainError::fail(format!(
-            "editor exited with {status}; plan file left as-is"
-        )));
-    }
-    Ok(())
+    let e = cmd.exec();
+    out.warn(&format!(
+        "could not spawn editor {prog}: {e}; continuing as a plain plan"
+    ));
 }
 
-/// `edit`: plan flow → editor → re-parse + re-validate → rewrite only if
-/// pruning/trimming changed the file. Never renames.
-fn cmd_edit(cli: &cli::Cli, out: &output::Out, e: &cli::Edit) -> Result<(), MainError> {
-    let so = pipeline(cli, out, &e.scan, &e.filters.filters)?;
-    let reqs: Vec<Req> = so
-        .filtered
-        .results
-        .iter()
-        .filter(|r| e.all || r.changed())
-        .map(req_from_renamed)
-        .collect();
-    let mut probe = fsprobe::FsProbe::new();
-    validate(
-        out,
-        &so.base,
-        &reqs,
-        &so.scan.on_disk,
-        &mut probe,
-        cli.global.force,
-        &so.plan_path,
-    )?;
-    let base_dir = so
-        .plan_path
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_default();
-    let mut pf = planfile::PlanFile::new(base_dir.clone());
-    for r in &reqs {
-        pf.push_pair(&r.src, &r.dst);
+/// Prune actions: read plan file, drop flagged pairs, rewrite in place on change
+fn cmd_prune(cli: &cli::Cli, out: &output::Out, p: &cli::Plan) -> Result<(), MainError> {
+    if !p.filters.filters.is_empty()
+        || p.all
+        || !p.scan.dirs.is_empty()
+        || p.scan.hidden
+        || p.scan.include_dirs
+    {
+        return Err(MainError::usage("prune takes no scan or filter arguments"));
     }
-    ensure_writable(&so.plan_path, cli.global.force)?;
-    std::fs::write(&so.plan_path, pf.render()).map_err(|e| {
-        MainError::fail(format!("writing plan file {}: {e}", so.plan_path.display()))
-    })?;
-    run_editor(&so.plan_path)?;
-    // Re-read what the editor saved and re-validate against disk.
-    let text = std::fs::read_to_string(&so.plan_path).map_err(|e| {
-        MainError::fail(format!("reading plan file {}: {e}", so.plan_path.display()))
-    })?;
-    let po =
-        planfile::parse(&text, base_dir.clone()).map_err(|e| MainError::usage(e.to_string()))?;
+    let cwd = std::env::current_dir()
+        .map_err(|e| MainError::fail(format!("cannot determine CWD: {e}")))?;
+    let pp = plan_path(&cwd, &cli.global);
+    if !pp.is_file() {
+        return Err(MainError::fail(format!(
+            "plan file not found: {}",
+            pp.display()
+        )));
+    }
+    let base = pp.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    if !base.is_dir() {
+        return Err(MainError::fail(format!(
+            "plan file's directory not found: {}",
+            base.display()
+        )));
+    }
+    let text = std::fs::read_to_string(&pp)
+        .map_err(|e| MainError::fail(format!("reading plan file {}: {e}", pp.display())))?;
+    let po = planfile::parse(&text, base.clone()).map_err(|e| MainError::usage(e.to_string()))?;
     for w in &po.warnings {
         out.warn(w);
     }
-    let mut pf2 = po.file;
-    let dirs: BTreeSet<String> = pf2
+    let mut pf = po.file;
+    let dirs: BTreeSet<String> = pf
         .pairs
         .iter()
         .map(|p| {
@@ -537,34 +542,34 @@ fn cmd_edit(cli: &cli::Cli, out: &output::Out, e: &cli::Edit) -> Result<(), Main
                 .unwrap_or_default()
         })
         .collect();
-    let disk = rename::dir_names(&base_dir, &dirs)
+    let disk = rename::dir_names(&base, &dirs)
         .map_err(|e| MainError::fail(format!("reading directories: {e}")))?;
-    let rep = pf2.prune(&disk, e.prune_missing, e.prune_same);
+    let rep = pf.prune(&disk, p.prune_missing, p.prune_same);
     for n in &rep.notes {
         out.info(n);
     }
-    let reqs2: Vec<Req> = pf2
-        .pairs
-        .iter()
-        .map(|p| Req::new(p.src.clone(), p.dst.clone(), Some(p.line)))
-        .collect();
-    let mut probe2 = fsprobe::FsProbe::new();
-    validate(
-        out,
-        &base_dir,
-        &reqs2,
-        &disk,
-        &mut probe2,
-        cli.global.force,
-        &so.plan_path,
-    )?;
-    if pf2.changed() {
-        std::fs::write(&so.plan_path, pf2.render()).map_err(|e| {
-            MainError::fail(format!("writing plan file {}: {e}", so.plan_path.display()))
-        })?;
-        out.info(&format!("plan file updated: {}", so.plan_path.display()));
+    let dropped = rep.missing + rep.same;
+    let plural = if dropped == 1 { "" } else { "s" };
+    if p.dry_run {
+        if dropped > 0 {
+            out.info(&format!(
+                "would drop {dropped} pair{plural} from {}",
+                pp.display()
+            ));
+        } else {
+            out.info("nothing to prune");
+        }
+        return Ok(());
+    }
+    if pf.changed() {
+        std::fs::write(&pp, pf.render())
+            .map_err(|e| MainError::fail(format!("writing plan file {}: {e}", pp.display())))?;
+        if dropped > 0 {
+            out.info(&format!("dropped {dropped} pair{plural}"));
+        }
+        out.info(&format!("plan file updated: {}", pp.display()));
     } else {
-        out.info("plan file unchanged");
+        out.info("nothing to prune");
     }
     Ok(())
 }

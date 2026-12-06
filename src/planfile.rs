@@ -1,5 +1,5 @@
 //! Plan file (§8): `< src` / `> dst` pair lines; every other line is a
-//! comment. Comments are retained with their positions so an `edit`
+//! comment. Comments are retained with their positions so a `plan -e`
 //! rewrite preserves user notes and stays byte-identical when nothing
 //! changed.
 //!
@@ -167,8 +167,8 @@ pub fn parse(text: &str, base_dir: PathBuf) -> Result<ParseOutcome, PlanFileErro
 }
 
 impl PlanFile {
-    /// A fresh, empty plan file (the `plan`/`edit` write path). Uses LF
-    /// endings and a trailing newline; the content is built by `push_pair`.
+    /// A fresh, empty plan file. Uses LF endings and a trailing newline; the
+    /// content is built by `push_pair`.
     pub fn new(base_dir: PathBuf) -> Self {
         Self {
             base_dir,

@@ -188,7 +188,7 @@ fn reapply_after_partial_rename_is_idempotent() {
 }
 
 #[test]
-fn edit_runs_editor_and_rewrites_plan() {
+fn plan_edit_execs_editor_and_apply_picks_up() {
     let d = fresh("edit");
     touch(&d.join("a.JPG"));
     let script = d.join("ed.sh");
@@ -199,26 +199,51 @@ fn edit_runs_editor_and_rewrites_plan() {
     .unwrap();
     std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     riff()
-        .args(["edit", "update", "/\\.JPG$/", ".jpg"])
+        .args(["plan", "-e", "update", "/\\.JPG$/", ".jpg"])
         .env("VISUAL", script.to_str().unwrap())
         .current_dir(&d)
         .assert()
         .success();
     let plan = std::fs::read_to_string(d.join(".riff-plan")).unwrap();
     assert!(plan.contains("a.jpg"), "plan: {plan}");
+    riff().arg("apply").current_dir(&d).assert().success();
+    assert!(
+        d.join("a.jpg").is_file(),
+        "apply must pick up the editor's save"
+    );
+    assert!(!d.join(".riff-plan").exists());
 }
 
 #[test]
-fn edit_without_editor_is_usage_error() {
+fn plan_edit_without_editor_continues_as_plain_plan() {
     let d = fresh("noeditor");
     touch(&d.join("a.JPG"));
     riff()
-        .args(["edit", "update", "/\\.JPG$/", ".jpg"])
+        .args(["plan", "-e", "update", "/\\.JPG$/", ".jpg"])
         .env_remove("VISUAL")
         .env_remove("EDITOR")
         .current_dir(&d)
         .assert()
-        .code(2);
+        .success()
+        .stderr(contains("no editor configured"));
+    let plan = std::fs::read_to_string(d.join(".riff-plan")).unwrap();
+    assert!(plan.contains("a.JPG"), "plan: {plan}");
+    assert!(plan.contains("a.jpg"), "plan: {plan}");
+}
+
+#[test]
+fn plan_edit_spawn_failure_continues_as_plain_plan() {
+    let d = fresh("badeditor");
+    touch(&d.join("a.JPG"));
+    riff()
+        .args(["plan", "-e", "update", "/\\.JPG$/", ".jpg"])
+        .env("VISUAL", "riff-nonexistent-editor-xyz")
+        .current_dir(&d)
+        .assert()
+        .success()
+        .stderr(contains("could not spawn editor"));
+    let plan = std::fs::read_to_string(d.join(".riff-plan")).unwrap();
+    assert!(plan.contains("a.jpg"), "plan: {plan}");
 }
 
 #[test]
@@ -344,52 +369,130 @@ fn case_only_rename_warns_on_case_sensitive_fs() {
 }
 
 #[test]
-fn edit_garbage_plan_fails_without_renames() {
+fn plan_edit_garbage_defers_validation_to_apply() {
     let d = fresh("garbage");
     touch(&d.join("a.JPG"));
     let script = d.join("ed.sh");
-    // Editor destroys the dst name: re-parse must fail, exit 2.
+    // Editor destroys the dst name: plan -e no longer re-parses, so the
+    // call succeeds (exit status is the editor's); apply is what fails.
     std::fs::write(&script, "#!/bin/sh\nprintf '< a.JPG\\n> \\n' > \"$1\"\n").unwrap();
     std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     riff()
-        .args(["edit", "update", "/\\.JPG$/", ".jpg"])
-        .env("VISUAL", script.to_str().unwrap())
-        .current_dir(&d)
-        .assert()
-        .code(2);
-    assert!(d.join("a.JPG").is_file(), "edit must never rename");
-}
-
-#[test]
-fn edit_prune_flags_drop_pairs() {
-    let d = fresh("prune");
-    touch(&d.join("b.JPG"));
-    touch(&d.join("a2"));
-    let script = d.join("ed.sh");
-    std::fs::write(
-        &script,
-        "#!/bin/sh\n{\n printf '< b.JPG\\n> b.jpg\\n\\n< a2\\n> a2\\n\\n< ghost\\n> ghost.jpg\\n' \n} > \"$1\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    riff()
-        .args([
-            "edit",
-            "--prune-missing",
-            "--prune-same",
-            "update",
-            "/\\.JPG$/",
-            ".jpg",
-        ])
+        .args(["plan", "-e", "update", "/\\.JPG$/", ".jpg"])
         .env("VISUAL", script.to_str().unwrap())
         .current_dir(&d)
         .assert()
         .success();
+    assert!(d.join("a.JPG").is_file(), "plan -e must never rename");
+    riff().arg("apply").current_dir(&d).assert().code(2);
+}
+
+#[test]
+fn plan_prune_flags_drop_pairs() {
+    let d = fresh("prune");
+    touch(&d.join("b.JPG"));
+    touch(&d.join("a2"));
+    plan_file(
+        &d,
+        &[("b.JPG", "b.jpg"), ("a2", "a2"), ("ghost", "ghost.jpg")],
+    );
+    riff()
+        .args(["plan", "--prune-missing", "--prune-same"])
+        .current_dir(&d)
+        .assert()
+        .success()
+        .stdout(contains("dropped 2 pairs"));
     let plan = std::fs::read_to_string(d.join(".riff-plan")).unwrap();
     assert!(plan.contains("b.jpg"), "plan: {plan}");
     assert!(!plan.contains("ghost"), "missing pair kept: {plan}");
     assert!(!plan.contains("> a2"), "same pair kept: {plan}");
-    assert!(d.join("a2").is_file(), "edit must never rename");
+    assert!(d.join("a2").is_file(), "prune must never rename");
+}
+
+#[test]
+fn plan_prune_missing_drops_stale_pairs() {
+    let d = fresh("prunemiss");
+    touch(&d.join("a"));
+    plan_file(&d, &[("a", "z"), ("ghost", "ghost2")]);
+    riff()
+        .args(["plan", "--prune-missing"])
+        .current_dir(&d)
+        .assert()
+        .success()
+        .stdout(contains("dropped 1 pair"));
+    let plan = std::fs::read_to_string(d.join(".riff-plan")).unwrap();
+    assert!(plan.contains("> z"), "kept pair: {plan}");
+    assert!(!plan.contains("ghost"), "missing pair kept: {plan}");
+}
+
+#[test]
+fn plan_prune_dry_run_touches_nothing() {
+    let d = fresh("prunedry");
+    touch(&d.join("a"));
+    plan_file(&d, &[("a", "z"), ("ghost", "ghost2")]);
+    let before = std::fs::read(d.join(".riff-plan")).unwrap();
+    riff()
+        .args(["plan", "--prune-missing", "-n"])
+        .current_dir(&d)
+        .assert()
+        .success()
+        .stdout(contains("would drop 1 pair"));
+    assert_eq!(std::fs::read(d.join(".riff-plan")).unwrap(), before);
+}
+
+#[test]
+fn plan_prune_no_plan_file_fails() {
+    let d = fresh("pruneno");
+    riff()
+        .args(["plan", "--prune-missing"])
+        .current_dir(&d)
+        .assert()
+        .code(1)
+        .stderr(contains("plan file not found"));
+}
+
+#[test]
+fn plan_prune_garbage_plan_is_usage_error() {
+    let d = fresh("prunegarb");
+    plan_file(&d, &[("a", "")]); // empty dst name does not parse
+    riff()
+        .args(["plan", "--prune-missing"])
+        .current_dir(&d)
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn plan_prune_rejects_planning_args() {
+    let d = fresh("pruneconf");
+    riff()
+        .args(["plan", "--prune-missing", "lowercase"])
+        .current_dir(&d)
+        .assert()
+        .code(2)
+        .stderr(contains("prune takes no scan or filter arguments"));
+}
+
+#[test]
+fn plan_edit_conflicts_with_prune() {
+    let d = fresh("editconf");
+    riff()
+        .args(["plan", "-e", "--prune-missing"])
+        .current_dir(&d)
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn plan_dry_run_outside_prune_is_usage_error() {
+    let d = fresh("planndry");
+    touch(&d.join("a.JPG"));
+    riff()
+        .args(["plan", "-n", "lowercase"])
+        .current_dir(&d)
+        .assert()
+        .code(2)
+        .stderr(contains("-n only applies to prune mode"));
 }
 
 /// `exec --dry-run` stdout for the given args, run in `d` (expect success).

@@ -16,7 +16,7 @@ Riff is a powerful and safe file batch rename utility using filters and workflow
 
 2. Open the plan file, review, and make changes as desired.
 
-3. `riff apply` — Rename files as defined in the plan. The plan file is deleted on success, or use `-k` to keep it.
+3. `riff apply` — Rename files as defined in the plan, and drop the plan file on success.
 
 ### Filters
 
@@ -71,8 +71,9 @@ Behaviour:
 | `-H`, `--hidden` | Include dot-entries (default: excluded). Any `.riff*` names are always excluded. |
 | `--include-dirs` | Scan/rename directories too. Default is to ignore anything but regular files. |
 | `-a`, `--all` | In `plan` mode: also write unchanged entries into the plan file. Default is to write only changed name pairs. |
-| `--prune-missing` / `--prune-same` | In `edit` mode: drop pairs whose source no longer exists on disk / whose rename is a no-op. |
-| `-n`, `--dry-run` | In `exec`/`apply` mode: Make no changes, rename nothing, keep the plan file. |
+| `-e`, `--edit` | In `plan` mode: once the plan file exists, open it in an editor. |
+| `--prune-missing` / `--prune-same` | Read the plan file and drop pairs whose source no longer exists or whose rename is a no-op. Rewrites the file in place. |
+| `-n`, `--dry-run` | Make no changes, rename nothing, keep the plan file, report what would be done. |
 | `-k`, `--keep-plan` | In `apply` mode: do not remove the plan file after successful renames. |
 | `-f`, `--force` | In `plan` mode: overwrite an existing plan file. In `exec`/`apply` mode: allow overwriting a target that exists on disk but is not part of the plan. |
 | `-v` / `-q` / `--debug` | More detail / errors only / full debug output. |
