@@ -73,6 +73,7 @@ Behaviour:
 | `-a`, `--all` | In `plan` mode: also write unchanged entries into the plan file. Default is to write only changed name pairs. |
 | `-e`, `--edit` | In `plan` mode: once the plan file exists, open it in an editor. |
 | `--prune-missing` / `--prune-same` | Read the plan file and drop pairs whose source no longer exists or whose rename is a no-op. Rewrites the file in place. |
+| `-c`, `--continue` | Continue a _plan_ and apply filters on top of destination filenames in an existing plan file. |
 | `-n`, `--dry-run` | Make no changes, rename nothing, keep the plan file, report what would be done. |
 | `-k`, `--keep-plan` | In `apply` mode: do not remove the plan file after successful renames. |
 | `-f`, `--force` | In `plan` mode: overwrite an existing plan file. In `exec`/`apply` mode: allow overwriting a target that exists on disk but is not part of the plan. |

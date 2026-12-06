@@ -603,3 +603,198 @@ fn plan_pair_listing_needs_verbose() {
         .success()
         .stdout(contains("a.JPG"));
 }
+
+#[test]
+fn plan_continue_updates_dst_only() {
+    let d = fresh("cont");
+    touch(&d.join("a.jpg"));
+    touch(&d.join("b.jpg"));
+    riff()
+        .args(["plan", "update", "/^a/", "c"])
+        .current_dir(&d)
+        .assert()
+        .success();
+    riff()
+        .args(["plan", "-c", "update", "/^c/", "d"])
+        .current_dir(&d)
+        .assert()
+        .success()
+        .stdout(contains("updated 1 pair"));
+    let plan = std::fs::read_to_string(d.join(".riff-plan")).unwrap();
+    assert!(plan.contains("< a.jpg"), "src untouched: {plan}");
+    assert!(plan.contains("> d.jpg"), "dst updated: {plan}");
+    assert!(!plan.contains("> c.jpg"), "old dst gone: {plan}");
+}
+
+#[test]
+fn plan_continue_keeps_untouched_pairs() {
+    let d = fresh("contall");
+    touch(&d.join("a.jpg"));
+    touch(&d.join("b.jpg"));
+    riff()
+        .args(["plan", "update", "/\\.jpg$/", ".png"])
+        .current_dir(&d)
+        .assert()
+        .success();
+    riff()
+        .args(["plan", "-c", "update", "/^a/", "x"])
+        .current_dir(&d)
+        .assert()
+        .success()
+        .stdout(contains("updated 1 pair"));
+    let plan = std::fs::read_to_string(d.join(".riff-plan")).unwrap();
+    assert!(plan.contains("> x.png"), "changed pair: {plan}");
+    assert!(plan.contains("> b.png"), "untouched pair survives: {plan}");
+    assert!(plan.contains("< b.jpg"), "untouched src: {plan}");
+}
+
+#[test]
+fn plan_continue_noop_keeps_file_identical() {
+    let d = fresh("contnoop");
+    touch(&d.join("a.jpg"));
+    riff()
+        .args(["plan", "update", "/^a/", "c"])
+        .current_dir(&d)
+        .assert()
+        .success();
+    let before = std::fs::read(d.join(".riff-plan")).unwrap();
+    riff()
+        .args(["plan", "-c", "update", "/^z/", "q"])
+        .current_dir(&d)
+        .assert()
+        .success()
+        .stdout(contains("no pairs changed"));
+    assert_eq!(
+        before,
+        std::fs::read(d.join(".riff-plan")).unwrap(),
+        "no-op must be byte-identical"
+    );
+}
+
+#[test]
+fn plan_continue_comments_survive() {
+    let d = fresh("contcomment");
+    touch(&d.join("a.jpg"));
+    riff()
+        .args(["plan", "update", "/^a/", "c"])
+        .current_dir(&d)
+        .assert()
+        .success();
+    let mut plan = std::fs::read_to_string(d.join(".riff-plan")).unwrap();
+    plan.insert_str(0, "# keep me\n");
+    std::fs::write(d.join(".riff-plan"), plan).unwrap();
+    riff()
+        .args(["plan", "-c", "update", "/^c/", "d"])
+        .current_dir(&d)
+        .assert()
+        .success();
+    let plan = std::fs::read_to_string(d.join(".riff-plan")).unwrap();
+    assert!(plan.contains("# keep me"), "comment survives: {plan}");
+    assert!(plan.contains("> d.jpg"), "dst updated: {plan}");
+}
+
+#[test]
+fn plan_continue_dry_run_touches_nothing() {
+    let d = fresh("contdry");
+    touch(&d.join("a.jpg"));
+    riff()
+        .args(["plan", "update", "/^a/", "c"])
+        .current_dir(&d)
+        .assert()
+        .success();
+    let before = std::fs::read(d.join(".riff-plan")).unwrap();
+    riff()
+        .args(["plan", "-c", "-n", "update", "/^c/", "d"])
+        .current_dir(&d)
+        .assert()
+        .success()
+        .stdout(contains("would update 1 pair"));
+    assert_eq!(
+        before,
+        std::fs::read(d.join(".riff-plan")).unwrap(),
+        "dry run must not touch the file"
+    );
+}
+
+#[test]
+fn plan_continue_requires_filter() {
+    let d = fresh("contnofilter");
+    riff()
+        .args(["plan", "-c"])
+        .current_dir(&d)
+        .assert()
+        .code(2)
+        .stderr(contains("at least one filter"));
+}
+
+#[test]
+fn plan_continue_missing_plan_file() {
+    let d = fresh("contmissing");
+    riff()
+        .args(["plan", "-c", "update", "/^x/", "y"])
+        .current_dir(&d)
+        .assert()
+        .code(1)
+        .stderr(contains("plan file not found"));
+}
+
+#[test]
+fn plan_continue_conflicts_with_scan_args() {
+    let d = fresh("contconflict");
+    riff()
+        .args(["plan", "-c", "-d", "x", "update", "/^a/", "b"])
+        .current_dir(&d)
+        .assert()
+        .code(2)
+        .stderr(contains("cannot be used with"));
+}
+
+#[test]
+fn plan_continue_duplicate_target_keeps_file() {
+    let d = fresh("contdup");
+    touch(&d.join("a.jpg"));
+    touch(&d.join("b.jpg"));
+    riff()
+        .args(["plan", "update", "/\\.jpg$/", ".png"])
+        .current_dir(&d)
+        .assert()
+        .success();
+    let before = std::fs::read(d.join(".riff-plan")).unwrap();
+    riff()
+        .args(["plan", "-c", "update", "/^a/", "z", "update", "/^b/", "z"])
+        .current_dir(&d)
+        .assert()
+        .code(1)
+        .stderr(contains("duplicate target"));
+    assert_eq!(
+        before,
+        std::fs::read(d.join(".riff-plan")).unwrap(),
+        "failed re-validation must not rewrite the file"
+    );
+}
+
+#[test]
+fn plan_continue_with_editor() {
+    let d = fresh("contedit");
+    touch(&d.join("a.jpg"));
+    riff()
+        .args(["plan", "update", "/^a/", "c"])
+        .current_dir(&d)
+        .assert()
+        .success();
+    let script = d.join("ed.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf '< a.jpg\\n> z.jpg\\n' > \"$1\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    riff()
+        .args(["plan", "-c", "-e", "update", "/^c/", "d"])
+        .env("VISUAL", script.to_str().unwrap())
+        .current_dir(&d)
+        .assert()
+        .success();
+    let plan = std::fs::read_to_string(d.join(".riff-plan")).unwrap();
+    assert!(plan.contains("> z.jpg"), "editor's save wins: {plan}");
+}

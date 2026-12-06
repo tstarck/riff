@@ -1,28 +1,6 @@
-//! Applying a parsed filter program to a list of entries (M2).
-//!
-//! Steps run left to right over each entry's *current* name: a `for` scope,
-//! when present, gates the step on the entry's current base-relative path
-//! (dir + current name — preceding steps may have changed the name, and
-//! scopes are re-evaluated against the evolving path, as the legacy
-//! re-evaluated its regexes against the evolving name).
-//!
-//! Counters (D2): each `insert` numbers exactly the entries it applied to,
-//! in scan order, starting at 1 — unscoped filters number the full list,
-//! scoped filters only their matches. Every `#` run in TEXT is replaced by
-//! the counter string (one increment per entry, all runs share the value).
-//!
-//! A filter result whose name part contains a path separator is an error
-//! (renames never cross directory boundaries, §9.1). The final name passes
-//! the hygiene pass: trimmed, with warnings for trimmed/odd/double
-//! whitespace; NUL, newline and empty-after-trim are errors.
-
-use std::collections::BTreeMap;
-
 use crate::counter::{CounterError, Fmt};
 use crate::dsl::{Program, Re, Scope, Step};
-use crate::name::{self, Hygiene, NameError};
-use crate::order::Pair;
-use crate::scan::Entry;
+use crate::name::{self, NameError};
 use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug)]
@@ -85,44 +63,46 @@ impl std::fmt::Display for FilterError {
 
 impl std::error::Error for FilterError {}
 
-/// One entry's result: the on-disk source path and the final name (same
-/// directory).
+/// One candidate rename: base-relative source and destination paths, same
+/// directory (renames never cross boundaries).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Renamed {
+pub struct RenamePair {
     /// Base-relative source path (on-disk form), e.g. `docs/a.jpg`.
-    pub rel: String,
-    /// Final name within the same directory (normalized: trimmed, no NUL/
-    /// newline, non-empty).
+    pub src: String,
+    /// Base-relative destination path in the same directory (normalized:
+    /// trimmed, no NUL/newline, non-empty).
     pub dst: String,
-    /// Hygiene diagnostics for `dst`.
-    pub hygiene: Hygiene,
 }
 
-impl Renamed {
+impl RenamePair {
+    /// Directory part of the paths (`""` = base dir).
+    pub fn dir(&self) -> &str {
+        self.src.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
+    }
     pub fn src_name(&self) -> &str {
-        self.rel
+        self.src
             .rsplit_once('/')
             .map(|(_, n)| n)
-            .unwrap_or(&self.rel)
+            .unwrap_or(&self.src)
+    }
+    pub fn dst_name(&self) -> &str {
+        self.dst
+            .rsplit_once('/')
+            .map(|(_, n)| n)
+            .unwrap_or(&self.dst)
     }
 
-    /// True when the filters changed the name.
+    /// True when the destination differs from the on-disk source.
     pub fn changed(&self) -> bool {
-        self.dst != self.src_name()
+        self.src != self.dst
     }
 }
 
 pub struct Filtered {
-    /// One result per entry, in entry (scan) order.
-    pub results: Vec<Renamed>,
-    /// dir (base-relative, `""` = base) → (src name, dst name) for the
-    /// changed entries only, in entry order. Feeds `order::order`.
-    /// Grouped for `order::order`; `main` regroups with per-req context,
-    /// so this is read by the filter tests, not the binary.
-    #[allow(dead_code)]
-    pub by_dir: BTreeMap<String, Vec<Pair>>,
+    /// One result pair per input pair, in input order.
+    pub results: Vec<RenamePair>,
     /// Hygiene warnings (names that were trimmed or contain odd/double
-    /// whitespace), in entry order.
+    /// whitespace), in input order.
     pub warnings: Vec<String>,
 }
 
@@ -449,11 +429,12 @@ fn squash(name: &str) -> String {
     out
 }
 
-/// Run the program over `entries` (already in scan order) and produce the
-/// per-entry results plus per-directory pairs for the ordering engine.
+/// Run the program over `pairs` (in scan order) and produce one result
+/// pair per input pair. Scopes and name ops act on the evolving
+/// destination name; `src` passes through untouched.
 pub fn apply(
     program: &Program,
-    entries: &[Entry],
+    pairs: &[RenamePair],
     ignore_case: bool,
 ) -> Result<Filtered, FilterError> {
     let mut steps: Vec<Compiled> = Vec::with_capacity(program.steps.len());
@@ -524,17 +505,16 @@ pub fn apply(
     let sep_re = regex::Regex::new(r"([\s_,:;()\[\]-])(\w)").expect("static regex compiles");
     let word_re = regex::Regex::new(r"\w+").expect("static regex compiles");
 
-    let mut results: Vec<Renamed> = Vec::with_capacity(entries.len());
-    let mut by_dir: BTreeMap<String, Vec<Pair>> = BTreeMap::new();
+    let mut results: Vec<RenamePair> = Vec::with_capacity(pairs.len());
     let mut warnings: Vec<String> = Vec::new();
 
-    for entry in entries {
-        let rel = entry.rel.clone();
-        let dir = entry.dir().to_string();
-        let mut name = entry.name().to_string();
+    for p in pairs {
+        let src = p.src.clone();
+        let dir = p.dir().to_string();
+        let mut name = p.dst_name().to_string();
 
         for step in steps.iter_mut() {
-            // Scope is evaluated against the *current* path: preceding
+            // Scope is evaluated against the *current* dst path: preceding
             // steps may have changed the name part.
             let rel_path: String = if dir.is_empty() {
                 name.clone()
@@ -556,7 +536,7 @@ pub fn apply(
                     idx,
                 } => {
                     let value = fmt.format(*idx).map_err(|source| FilterError::Counter {
-                        rel: rel.clone(),
+                        rel: src.clone(),
                         source,
                     })?;
                     *idx += 1;
@@ -591,30 +571,24 @@ pub fn apply(
         }
 
         let (dst, hygiene) = name::normalize(&name).map_err(|source| FilterError::Name {
-            rel: rel.clone(),
+            rel: src.clone(),
             source,
         })?;
         if dst.contains('/') {
-            return Err(FilterError::PathSeparator { rel, dst });
+            return Err(FilterError::PathSeparator { rel: src, dst });
         }
         if let Some(w) = name::describe(hygiene, &dst) {
-            warnings.push(format!("{rel}: {w}"));
+            warnings.push(format!("{src}: {w}"));
         }
-        let renamed = Renamed { rel, dst, hygiene };
-        if renamed.changed() {
-            by_dir
-                .entry(dir)
-                .or_default()
-                .push(Pair::new(entry.name(), renamed.dst.clone()));
-        }
-        results.push(renamed);
+        let dst = if dir.is_empty() {
+            dst
+        } else {
+            format!("{dir}/{dst}")
+        };
+        results.push(RenamePair { src, dst });
     }
 
-    Ok(Filtered {
-        results,
-        by_dir,
-        warnings,
-    })
+    Ok(Filtered { results, warnings })
 }
 
 #[cfg(test)]
@@ -622,18 +596,24 @@ mod tests {
     use super::*;
     use crate::dsl;
 
-    fn entries(names: &[&str]) -> Vec<Entry> {
-        names.iter().map(|n| Entry { rel: n.to_string() }).collect()
+    fn pairs(names: &[&str]) -> Vec<RenamePair> {
+        names
+            .iter()
+            .map(|n| RenamePair {
+                src: n.to_string(),
+                dst: n.to_string(),
+            })
+            .collect()
     }
 
     fn run(tokens: &[&str], names: &[&str]) -> Result<Filtered, FilterError> {
         let tokens: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
         let prog = dsl::parse(&tokens).expect("dsl parses");
-        apply(&prog, &entries(names), false)
+        apply(&prog, &pairs(names), false)
     }
 
     fn dsts(f: &Filtered) -> Vec<&str> {
-        f.results.iter().map(|r| r.dst.as_str()).collect()
+        f.results.iter().map(|r| r.dst_name()).collect()
     }
 
     // ---- insert ----
@@ -898,7 +878,7 @@ mod tests {
     fn ignore_case_applies_to_scopes_and_regexes() {
         let tokens: Vec<String> = vec!["for".into(), "*.JPG".into(), "uppercase".into()];
         let prog = dsl::parse(&tokens).unwrap();
-        let f = apply(&prog, &entries(&["a.jpg", "b.png"]), true).unwrap();
+        let f = apply(&prog, &pairs(&["a.jpg", "b.png"]), true).unwrap();
         assert_eq!(dsts(&f), vec!["A.JPG", "b.png"]);
     }
 
@@ -939,7 +919,7 @@ mod tests {
         // characters and produces no error)
         let tokens: Vec<String> = vec!["update".into(), "/a/".into(), "\n".into()];
         let prog = dsl::parse(&tokens).unwrap();
-        let f = apply(&prog, &entries(&["a"]), false);
+        let f = apply(&prog, &pairs(&["a"]), false);
         assert!(matches!(
             f,
             Err(FilterError::Name {
@@ -952,44 +932,28 @@ mod tests {
     // ---- output shape ----
 
     #[test]
-    fn by_dir_groups_and_drops_identities() {
-        // Unscoped filter: every entry changes, grouped by directory.
+    fn results_keep_all_pairs() {
+        // Unscoped filter: every pair changes; dirs are preserved in dst.
         let f = run(&["insert", "x", "@0"], &["a.jpg", "docs/b.jpg", "c.txt"]).unwrap();
-        let root: Vec<_> = f
-            .by_dir
-            .get("")
-            .unwrap()
-            .iter()
-            .map(|p| (p.src.as_str(), p.dst.as_str()))
-            .collect();
-        assert_eq!(root, vec![("a.jpg", "xa.jpg"), ("c.txt", "xc.txt")]);
-        let docs: Vec<_> = f
-            .by_dir
-            .get("docs")
-            .unwrap()
-            .iter()
-            .map(|p| (p.src.as_str(), p.dst.as_str()))
-            .collect();
-        assert_eq!(docs, vec![("b.jpg", "xb.jpg")]);
         assert_eq!(f.results.len(), 3);
+        assert_eq!(f.results[0].src, "a.jpg");
+        assert_eq!(f.results[0].dst, "xa.jpg");
+        assert!(f.results[0].changed());
+        assert_eq!(f.results[1].src, "docs/b.jpg");
+        assert_eq!(f.results[1].dst, "docs/xb.jpg");
+        assert_eq!(f.results[2].dst, "xc.txt");
 
         // Scoped: the glob doesn't cross `/`, so docs/b.jpg is unchanged —
-        // kept in results, dropped from by_dir.
+        // kept as an identity pair (src == dst).
         let f = run(
             &["for", "*.jpg", "insert", "x", "@0"],
             &["a.jpg", "docs/b.jpg", "c.txt"],
         )
         .unwrap();
-        assert!(!f.by_dir.contains_key("docs"));
-        let root: Vec<_> = f
-            .by_dir
-            .get("")
-            .unwrap()
-            .iter()
-            .map(|p| (p.src.as_str(), p.dst.as_str()))
-            .collect();
-        assert_eq!(root, vec![("a.jpg", "xa.jpg")]);
         assert_eq!(f.results.len(), 3);
+        assert!(f.results[0].changed());
+        assert!(!f.results[1].changed());
+        assert_eq!(f.results[1].dst, "docs/b.jpg");
         assert!(!f.results[2].changed());
     }
 

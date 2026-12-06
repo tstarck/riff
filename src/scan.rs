@@ -1,39 +1,11 @@
-//! Multi-root directory listing (non-recursive), entry selection, sorting.
-//!
-//! Entries are recorded base-relative (`docs/a.jpg`). Default selection:
-//! regular files + symlinks→files. `--include-dirs` adds directories and
-//! symlinks→dirs. Dot-entries are excluded unless `-H`. Anything whose name
-//! starts with `.riff` is always excluded (plan-file namespace), as is the
-//! active plan file itself. Broken symlinks are skipped.
-//!
-//! `on_disk` records *all* names per directory (unfiltered) so foreign-
-//! target checks see the true directory contents.
-
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-pub struct Entry {
-    /// Base-relative path, e.g. `docs/a.jpg` or `a.jpg`.
-    pub rel: String,
-}
-
-impl Entry {
-    pub fn dir(&self) -> &str {
-        self.rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
-    }
-    pub fn name(&self) -> &str {
-        self.rel
-            .rsplit_once('/')
-            .map(|(_, n)| n)
-            .unwrap_or(&self.rel)
-    }
-}
+use crate::filter::RenamePair;
 
 pub struct ScanResult {
-    /// Sorted (directory order, then name order — natural or byte).
-    pub entries: Vec<Entry>,
-    /// dir (base-relative, "" = root) → every name present in that dir.
+    pub pairs: Vec<RenamePair>,
     pub on_disk: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -73,7 +45,7 @@ impl std::error::Error for ScanError {}
 
 /// Scan `roots` (resolved against `base`); returns sorted entries.
 pub fn scan(base: &Path, roots: &[PathBuf], opts: &ScanOpts) -> Result<ScanResult, ScanError> {
-    let mut entries: Vec<Entry> = Vec::new();
+    let mut pairs: Vec<RenamePair> = Vec::new();
     let mut on_disk: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for root in roots {
@@ -134,15 +106,18 @@ pub fn scan(base: &Path, roots: &[PathBuf], opts: &ScanOpts) -> Result<ScanResul
             } else {
                 format!("{prefix}/{name}")
             };
-            entries.push(Entry { rel });
+            pairs.push(RenamePair {
+                src: rel.clone(),
+                dst: rel,
+            });
         }
         let dir_key = prefix;
         on_disk.entry(dir_key).or_default().extend(names);
     }
 
-    entries.sort_by(|a, b| {
-        let (da, na) = (a.dir(), a.name());
-        let (db, nb) = (b.dir(), b.name());
+    pairs.sort_by(|a, b| {
+        let (da, na) = (a.dir(), a.src_name());
+        let (db, nb) = (b.dir(), b.src_name());
         let c = cmp_key(da, db, opts.byte_sort);
         if c != Ordering::Equal {
             return c;
@@ -150,7 +125,7 @@ pub fn scan(base: &Path, roots: &[PathBuf], opts: &ScanOpts) -> Result<ScanResul
         cmp_key(na, nb, opts.byte_sort)
     });
 
-    Ok(ScanResult { entries, on_disk })
+    Ok(ScanResult { pairs, on_disk })
 }
 
 /// Would this directory entry be part of the rename set?

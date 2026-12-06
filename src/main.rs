@@ -180,21 +180,21 @@ fn pipeline(
     let sr = scan::scan(&base, &roots, &opts).map_err(|e| MainError::fail(e.to_string()))?;
     out.dbg(&format!(
         "scanned {} file(s) under {}",
-        sr.entries.len(),
+        sr.pairs.len(),
         base.display()
     ));
 
-    // §10.1 hygiene pass on scan entries (the on-disk names that will be
+    // §10.1 hygiene pass on scan pairs (the on-disk names that will be
     // renamed): collect errors, report all together.
     let mut errs = Vec::new();
-    for e in &sr.entries {
-        match name::check(e.name()) {
+    for p in &sr.pairs {
+        match name::check(p.src_name()) {
             Ok((n, h)) => {
                 if let Some(w) = name::describe(h, &n) {
                     out.warn(&w);
                 }
             }
-            Err(ne) => errs.push(format!("{}: {ne}", e.rel)),
+            Err(ne) => errs.push(format!("{}: {ne}", p.src)),
         }
     }
     if !errs.is_empty() {
@@ -208,7 +208,7 @@ fn pipeline(
     }
 
     let program = dsl::parse(filters).map_err(|e| MainError::usage(format!("filter: {e}")))?;
-    let filtered = filter::apply(&program, &sr.entries, cli.global.ignore_case)
+    let filtered = filter::apply(&program, &sr.pairs, cli.global.ignore_case)
         .map_err(|e| MainError::fail(e.to_string()))?;
     out.dbg(&format!(
         "{} file(s) scanned, {} renamed, {} unchanged",
@@ -384,15 +384,17 @@ fn validate(
 }
 
 /// A filter result as a requested rename: base-relative src and dst.
-fn req_from_renamed(r: &filter::Renamed) -> Req {
-    let dir = r.rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-    Req::new(r.rel.clone(), relp(dir, &r.dst), None)
+fn req_from_pair(p: &filter::RenamePair) -> Req {
+    Req::new(p.src.clone(), p.dst.clone(), None)
 }
 
 /// plan: pipeline → validate → write plan file → exec editor
 fn cmd_plan(cli: &cli::Cli, out: &output::Out, p: &cli::Plan) -> Result<(), MainError> {
     if p.prune_missing || p.prune_same {
         return cmd_prune(cli, out, p);
+    }
+    if p.continue_ {
+        return cmd_plan_continue(cli, out, p);
     }
 
     // TODO This should not error; the -n should be harmless even if useless
@@ -408,7 +410,7 @@ fn cmd_plan(cli: &cli::Cli, out: &output::Out, p: &cli::Plan) -> Result<(), Main
         .results
         .iter()
         .filter(|r| p.all || r.changed())
-        .map(req_from_renamed)
+        .map(req_from_pair)
         .collect();
     let mut probe = fsprobe::FsProbe::new();
     validate(
@@ -429,19 +431,7 @@ fn cmd_plan(cli: &cli::Cli, out: &output::Out, p: &cli::Plan) -> Result<(), Main
     for r in &reqs {
         pf.push_pair(&r.src, &r.dst);
     }
-    let editor = if p.edit {
-        match resolve_editor() {
-            Some(e) => Some(e),
-            None => {
-                out.warn(
-                    "no editor found; continuing as a plain plan",
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let editor = if p.edit { editor_or_warn(out) } else { None };
     ensure_writable(&so.plan_path, cli.global.force)?;
     std::fs::write(&so.plan_path, pf.render()).map_err(|e| {
         MainError::fail(format!("writing plan file {}: {e}", so.plan_path.display()))
@@ -470,6 +460,18 @@ fn cmd_plan(cli: &cli::Cli, out: &output::Out, p: &cli::Plan) -> Result<(), Main
     }
     out.info2(&format!("plan file: {}", so.plan_path.display()));
     Ok(())
+}
+
+/// The editor for `-e`, or None after a warning (best-effort: a missing
+/// editor never fails the plan).
+fn editor_or_warn(out: &output::Out) -> Option<String> {
+    match resolve_editor() {
+        Some(e) => Some(e),
+        None => {
+            out.warn("no editor configured (set $VISUAL or $EDITOR); continuing as a plain plan");
+            None
+        }
+    }
 }
 
 fn resolve_editor() -> Option<String> {
@@ -570,6 +572,121 @@ fn cmd_prune(cli: &cli::Cli, out: &output::Out, p: &cli::Plan) -> Result<(), Mai
         out.info(&format!("plan file updated: {}", pp.display()));
     } else {
         out.info("nothing to prune");
+    }
+    Ok(())
+}
+
+/// `plan -c`: continue from the existing plan file. Pairs come from the
+/// plan file, not the disk; the filters run against each pair's evolving
+/// destination name, leaving `src` untouched so it still matches the disk
+/// at `apply` time. The result is re-validated and written back in place;
+/// comments and layout survive, and a no-op stays byte-identical.
+fn cmd_plan_continue(cli: &cli::Cli, out: &output::Out, p: &cli::Plan) -> Result<(), MainError> {
+    if p.filters.filters.is_empty() {
+        return Err(MainError::usage("-c requires at least one filter"));
+    }
+    let cwd = std::env::current_dir()
+        .map_err(|e| MainError::fail(format!("cannot determine CWD: {e}")))?;
+    let pp = plan_path(&cwd, &cli.global);
+    if !pp.is_file() {
+        return Err(MainError::fail(format!(
+            "plan file not found: {}",
+            pp.display()
+        )));
+    }
+    let base = pp.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    if !base.is_dir() {
+        return Err(MainError::fail(format!(
+            "plan file's directory not found: {}",
+            base.display()
+        )));
+    }
+    let text = std::fs::read_to_string(&pp)
+        .map_err(|e| MainError::fail(format!("reading plan file {}: {e}", pp.display())))?;
+    let po = planfile::parse(&text, base.clone()).map_err(|e| MainError::usage(e.to_string()))?;
+    for w in &po.warnings {
+        out.warn(w);
+    }
+    if po.file.pairs.is_empty() {
+        out.info("plan file has no pairs; nothing to do");
+        return Ok(());
+    }
+    let pairs: Vec<filter::RenamePair> = po
+        .file
+        .pairs
+        .iter()
+        .map(|p| filter::RenamePair {
+            src: p.src.clone(),
+            dst: p.dst.clone(),
+        })
+        .collect();
+    let program =
+        dsl::parse(&p.filters.filters).map_err(|e| MainError::usage(format!("filter: {e}")))?;
+    let filtered = filter::apply(&program, &pairs, cli.global.ignore_case)
+        .map_err(|e| MainError::fail(e.to_string()))?;
+    for w in &filtered.warnings {
+        out.warn(w);
+    }
+    // Re-validate against the disk like a fresh plan (duplicate targets,
+    // foreign-occupied names, cross-boundary, plan-file guard, case-only
+    // warnings).
+    let mut dirs: BTreeSet<String> = BTreeSet::new();
+    dirs.insert(String::new());
+    for r in &filtered.results {
+        if let Some((d, _)) = r.src.rsplit_once('/') {
+            dirs.insert(d.to_string());
+        }
+        if let Some((d, _)) = r.dst.rsplit_once('/') {
+            dirs.insert(d.to_string());
+        }
+    }
+    let disk = rename::dir_names(&base, &dirs)
+        .map_err(|e| MainError::fail(format!("reading directories: {e}")))?;
+    let reqs: Vec<Req> = filtered
+        .results
+        .iter()
+        .zip(&po.file.pairs)
+        .map(|(r, p)| Req::new(r.src.clone(), r.dst.clone(), Some(p.line)))
+        .collect();
+    let mut probe = fsprobe::FsProbe::new();
+    validate(out, &base, &reqs, &disk, &mut probe, cli.global.force, &pp)?;
+    // Write the new dsts back into the parsed file: comments, line
+    // numbers and layout survive untouched.
+    let mut pf = po.file;
+    for (p, r) in pf.pairs.iter_mut().zip(&filtered.results) {
+        p.dst = r.dst.clone();
+    }
+    let editor = if p.edit { editor_or_warn(out) } else { None };
+    let changed = filtered
+        .results
+        .iter()
+        .zip(&pairs)
+        .filter(|(r, q)| r.dst != q.dst)
+        .count();
+    let plural = if changed == 1 { "" } else { "s" };
+    if p.dry_run {
+        if changed > 0 {
+            out.info(&format!(
+                "would update {changed} pair{plural} in {}",
+                pp.display()
+            ));
+        } else {
+            out.info("no pairs changed");
+        }
+        return Ok(());
+    }
+    if pf.changed() {
+        std::fs::write(&pp, pf.render())
+            .map_err(|e| MainError::fail(format!("writing plan file {}: {e}", pp.display())))?;
+        out.info(&format!(
+            "updated {changed} pair{plural} in {}",
+            pp.display()
+        ));
+    } else {
+        out.info("no pairs changed");
+    }
+    if let Some(editor) = editor {
+        exec_editor(out, &editor, &pp);
     }
     Ok(())
 }
@@ -708,7 +825,7 @@ fn cmd_exec(cli: &cli::Cli, out: &output::Out, x: &cli::Exec) -> Result<(), Main
         .results
         .iter()
         .filter(|r| r.changed())
-        .map(req_from_renamed)
+        .map(req_from_pair)
         .collect();
     let mut probe = fsprobe::FsProbe::new();
     let pairs_by_dir = validate(

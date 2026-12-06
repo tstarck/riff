@@ -85,6 +85,15 @@ pub struct Plan {
     #[arg(long = "prune-same")]
     pub prune_same: bool,
 
+    #[arg(id = "continue", short = 'c', long = "continue")]
+    #[arg(conflicts_with = "prune_missing")]
+    #[arg(conflicts_with = "prune_same")]
+    #[arg(conflicts_with = "all")]
+    #[arg(conflicts_with = "dirs")]
+    #[arg(conflicts_with = "hidden")]
+    #[arg(conflicts_with = "include_dirs")]
+    pub continue_: bool,
+
     #[arg(short = 'n', long = "dry-run")]
     pub dry_run: bool,
 
