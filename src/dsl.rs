@@ -1,15 +1,14 @@
-//! Filter DSL: tokenize, name prefix resolution, arg types, precise errors.
+//! Filter DSL: tokenize, name prefix resolution, arg types, precise errors
 //!
-//! Grammar (§6–7): `NAME args…` applied left to right; `/…/` regex args
-//! (`\/` escapes, optional inline `i` flag); `@N` char positions (negative
-//! counts from the end); bare tokens are literals; `pad:N`/`ord`/`roman`/
-//! `from:N` modifiers. `for <PATTERN> <FILTER>` binds a scope (regex when
-//! the pattern is slash-delimited, glob otherwise) to the single following
-//! filter.
+//! Grammar: `NAME args…` applied left to right; `/…/` regex args (`\/` escapes,
+//! optional inline `i` flag); `@N` char positions (negative counts from the
+//! end); bare tokens are literals; `pad:N`/`ord`/`roman`/ `from:N` modifiers.
+//! `for <PATTERN> <FILTER>` binds a scope (regex when the pattern is
+//! slash-delimited, glob otherwise) to the single following filter.
 //!
-//! Argument positions are filter-specific, so a bare token that happens to
-//! be a filter name is still taken as an argument when the filter expects
-//! one there (`insert update` inserts the literal `update`).
+//! Argument positions are filter-specific, so a bare token that happens to be a
+//! filter name is still taken as an argument when the filter expects one there
+//! (`insert update` inserts the literal `update`).
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Re {

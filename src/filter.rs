@@ -1,6 +1,7 @@
 use crate::counter::{CounterError, Fmt};
 use crate::dsl::{Program, Re, Scope, Step};
 use crate::name::{self, NameError};
+use crate::relpath;
 use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug)]
@@ -63,33 +64,29 @@ impl std::fmt::Display for FilterError {
 
 impl std::error::Error for FilterError {}
 
-/// One candidate rename: base-relative source and destination paths, same
-/// directory (renames never cross boundaries).
+/// One candidate rename: source and destination paths. Scan- and
+/// filter-produced pairs share a directory (renames never cross
+/// boundaries); hand-written plan pairs may carry different dirs, which
+/// validation rejects by comparing the dir fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenamePair {
-    /// Base-relative source path (on-disk form), e.g. `docs/a.jpg`.
-    pub src: String,
-    /// Base-relative destination path in the same directory (normalized:
-    /// trimmed, no NUL/newline, non-empty).
-    pub dst: String,
+    /// Source path: directory (`""` = base) plus name.
+    pub src: relpath::RelativePath,
+    /// Destination path (name normalized: trimmed, no NUL/newline,
+    /// non-empty).
+    pub dst: relpath::RelativePath,
 }
 
 impl RenamePair {
-    /// Directory part of the paths (`""` = base dir).
+    /// Directory of the source path (`""` = base dir).
     pub fn dir(&self) -> &str {
-        self.src.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
+        self.src.dir()
     }
     pub fn src_name(&self) -> &str {
-        self.src
-            .rsplit_once('/')
-            .map(|(_, n)| n)
-            .unwrap_or(&self.src)
+        self.src.name()
     }
     pub fn dst_name(&self) -> &str {
-        self.dst
-            .rsplit_once('/')
-            .map(|(_, n)| n)
-            .unwrap_or(&self.dst)
+        self.dst.name()
     }
 
     /// True when the destination differs from the on-disk source.
@@ -170,10 +167,7 @@ fn compile_scope(scope: &Scope, ignore_case: bool) -> Result<ScopeM, FilterError
     match scope {
         Scope::Re(re) => Ok(ScopeM::Re(compile_re(re, ignore_case, "scope pattern")?)),
         Scope::Glob(pat) => {
-            // `*` and `?` do not cross `/`; only `**` does. (globset's
-            // default lets `*` cross separators, which would make `for
-            // *.jpg` match `docs/a.jpg` and break the §7 contract that a
-            // scope matches the base-relative path.)
+            // `*` and `?` do not cross `/`; only `**` does
             let g = globset::GlobBuilder::new(pat)
                 .case_insensitive(ignore_case)
                 .literal_separator(true)
@@ -513,21 +507,25 @@ pub fn apply(
         let dir = p.dir().to_string();
         let mut name = p.dst_name().to_string();
 
+        // Scope is evaluated against the *current* dst path: preceding steps
+        // may have changed the name part. Built on demand, invalidated when
+        // the name changes.
+        let mut rel_path: Option<String> = None;
+
         for step in steps.iter_mut() {
-            // Scope is evaluated against the *current* dst path: preceding
-            // steps may have changed the name part.
-            let rel_path: String = if dir.is_empty() {
-                name.clone()
-            } else {
-                format!("{dir}/{name}")
-            };
-            let scope_ok = match &step.scope {
-                None => true,
-                Some(s) => s.matches(&rel_path),
-            };
-            if !scope_ok {
-                continue;
+            if let Some(scope) = &step.scope {
+                let path = rel_path.get_or_insert_with(|| {
+                    if dir.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{dir}/{name}")
+                    }
+                });
+                if !scope.matches(path) {
+                    continue;
+                }
             }
+            let mut changed = false;
             match &mut step.op {
                 Op::Insert {
                     text,
@@ -536,12 +534,13 @@ pub fn apply(
                     idx,
                 } => {
                     let value = fmt.format(*idx).map_err(|source| FilterError::Counter {
-                        rel: src.clone(),
+                        rel: src.to_string(),
                         source,
                     })?;
                     *idx += 1;
                     let replacement = counter_text(text, &value);
                     insert_at_char(&mut name, *pos, &replacement);
+                    changed = !replacement.is_empty();
                 }
                 Op::Cut { start, len } => {
                     let n = name.chars().count() as i64;
@@ -549,43 +548,78 @@ pub fn apply(
                     let e = (s + *len as i64).min(n);
                     if s < e {
                         remove_char_range(&mut name, s as usize, e as usize);
+                        changed = true;
                     }
                 }
                 Op::Update { re, repl } => {
-                    name = re.replace_all(&name, repl.as_str()).into_owned();
+                    let new = re.replace_all(&name, repl.as_str()).into_owned();
+                    if new != name {
+                        name = new;
+                        changed = true;
+                    }
                 }
                 Op::Delete { re } => {
-                    name = re.replace_all(&name, "").into_owned();
+                    let new = re.replace_all(&name, "").into_owned();
+                    if new != name {
+                        name = new;
+                        changed = true;
+                    }
                 }
-                Op::Lower => name = name.to_lowercase(),
-                Op::Upper => name = name.to_uppercase(),
+                Op::Lower => {
+                    let new = name.to_lowercase();
+                    if new != name {
+                        name = new;
+                        changed = true;
+                    }
+                }
+                Op::Upper => {
+                    let new = name.to_uppercase();
+                    if new != name {
+                        name = new;
+                        changed = true;
+                    }
+                }
                 Op::Title { per_word } => {
-                    name = if *per_word {
+                    let new = if *per_word {
                         title_words(&name, &word_re)
                     } else {
                         title_after_sep(&name, &sep_re)
                     };
+                    if new != name {
+                        name = new;
+                        changed = true;
+                    }
                 }
-                Op::Squash => name = squash(&name),
+                Op::Squash => {
+                    let new = squash(&name);
+                    if new != name {
+                        name = new;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                rel_path = None;
             }
         }
 
         let (dst, hygiene) = name::normalize(&name).map_err(|source| FilterError::Name {
-            rel: src.clone(),
+            rel: src.to_string(),
             source,
         })?;
         if dst.contains('/') {
-            return Err(FilterError::PathSeparator { rel: src, dst });
+            return Err(FilterError::PathSeparator {
+                rel: src.to_string(),
+                dst,
+            });
         }
         if let Some(w) = name::describe(hygiene, &dst) {
             warnings.push(format!("{src}: {w}"));
         }
-        let dst = if dir.is_empty() {
-            dst
-        } else {
-            format!("{dir}/{dst}")
-        };
-        results.push(RenamePair { src, dst });
+        results.push(RenamePair {
+            src,
+            dst: relpath::RelativePath::new(dir, dst),
+        });
     }
 
     Ok(Filtered { results, warnings })
@@ -600,8 +634,8 @@ mod tests {
         names
             .iter()
             .map(|n| RenamePair {
-                src: n.to_string(),
-                dst: n.to_string(),
+                src: relpath::split(n),
+                dst: relpath::split(n),
             })
             .collect()
     }
@@ -936,12 +970,12 @@ mod tests {
         // Unscoped filter: every pair changes; dirs are preserved in dst.
         let f = run(&["insert", "x", "@0"], &["a.jpg", "docs/b.jpg", "c.txt"]).unwrap();
         assert_eq!(f.results.len(), 3);
-        assert_eq!(f.results[0].src, "a.jpg");
-        assert_eq!(f.results[0].dst, "xa.jpg");
+        assert_eq!(f.results[0].src.to_string(), "a.jpg");
+        assert_eq!(f.results[0].dst.to_string(), "xa.jpg");
         assert!(f.results[0].changed());
-        assert_eq!(f.results[1].src, "docs/b.jpg");
-        assert_eq!(f.results[1].dst, "docs/xb.jpg");
-        assert_eq!(f.results[2].dst, "xc.txt");
+        assert_eq!(f.results[1].src.to_string(), "docs/b.jpg");
+        assert_eq!(f.results[1].dst.to_string(), "docs/xb.jpg");
+        assert_eq!(f.results[2].dst.to_string(), "xc.txt");
 
         // Scoped: the glob doesn't cross `/`, so docs/b.jpg is unchanged —
         // kept as an identity pair (src == dst).
@@ -953,7 +987,7 @@ mod tests {
         assert_eq!(f.results.len(), 3);
         assert!(f.results[0].changed());
         assert!(!f.results[1].changed());
-        assert_eq!(f.results[1].dst, "docs/b.jpg");
+        assert_eq!(f.results[1].dst.to_string(), "docs/b.jpg");
         assert!(!f.results[2].changed());
     }
 

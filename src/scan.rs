@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::filter::RenamePair;
+use crate::relpath;
 
 pub struct ScanResult {
     pub pairs: Vec<RenamePair>,
@@ -101,14 +102,9 @@ pub fn scan(base: &Path, roots: &[PathBuf], opts: &ScanOpts) -> Result<ScanResul
             if !selected(&name, &ft, opts, &root, base) {
                 continue;
             }
-            let rel = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
             pairs.push(RenamePair {
-                src: rel.clone(),
-                dst: rel,
+                src: relpath::RelativePath::new(prefix.clone(), name.clone()),
+                dst: relpath::RelativePath::new(prefix.clone(), name),
             });
         }
         let dir_key = prefix;
@@ -137,14 +133,15 @@ fn selected(name: &str, ft: &std::fs::FileType, opts: &ScanOpts, dir: &Path, bas
     if name.starts_with('.') && !opts.hidden {
         return false;
     }
-    // The active plan file, even if outside the .riff prefix.
+    // The active plan file, even if outside the .riff prefix (split at the
+    // last slash: the file lives in its full parent dir, nested or not).
     if let Some(pf) = &opts.plan_file_rel {
-        if let Some((pdir, pname)) = pf.split_once('/') {
-            let pdir_root = base.join(pdir);
-            if pdir_root == dir && pname == name {
+        let sp = relpath::split(pf);
+        if sp.dir().is_empty() {
+            if base == dir && sp.name() == name {
                 return false;
             }
-        } else if base == dir && *pf == name {
+        } else if base.join(sp.dir()) == dir && sp.name() == name {
             return false;
         }
     }

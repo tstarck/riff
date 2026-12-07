@@ -1,22 +1,24 @@
-//! Plan file (§8): `< src` / `> dst` pair lines; every other line is a
-//! comment. Comments are retained with their positions so a `plan -e`
-//! rewrite preserves user notes and stays byte-identical when nothing
-//! changed.
+//! Plan file
 //!
-//! A pair is a line starting with `<` immediately followed by a line
-//! starting with `>`; exactly one space after the marker is stripped, and
-//! the remainder passes the hygiene pass (§10.1) — trimmed with a warning
-//! naming the line. Dangling `<` and orphan `>` are warnings with line
-//! numbers, never errors. NUL or empty-after-trim names are errors.
+//! Line pair `< src` / `> dst` defines a rename; every other line is a comment.
+//! Comments are retained with their positions so a `plan -e` rewrite preserves
+//! user notes and stays byte-identical when nothing changed.
 //!
-//! Paths in the file are relative to the plan file's directory
-//! (`base_dir`); the plan file is portable across CWDs.
+//! A pair is a line starting with `<` immediately followed by a line starting
+//! with `>`; exactly one space after the marker is stripped, and the remainder
+//! passes the hygiene pass — trimmed with a warning naming the line. Dangling
+//! `<` and orphan `>` are warnings with line numbers, never errors. NUL or
+//! empty-after-trim names are errors.
+//!
+//! Paths in the file are relative to the plan file's directory (`base_dir`);
+//! the plan file is portable across CWDs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 
 use crate::name::{self, NameError};
+use crate::relpath;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pair {
@@ -94,8 +96,8 @@ pub struct PlanFile {
     ends_with_newline: bool,
 }
 
-/// Strip the marker char and exactly one following space, then run the
-/// hygiene pass (§10.1) on the remainder.
+/// Strip the marker char and exactly one following space, then run the hygiene
+/// pass on the remainder.
 fn name_from(raw: &str, line: usize) -> Result<(String, Option<String>), PlanFileError> {
     let raw = raw.strip_prefix(' ').unwrap_or(raw);
     match name::normalize(raw) {
@@ -180,9 +182,9 @@ impl PlanFile {
         }
     }
 
-    /// Append a pair. Blank lines separate pairs for readability (§8.1) —
-    /// they are not syntax. `Pair.line` is the 1-based line number the `<`
-    /// marker will have once rendered, so replay diagnostics name real lines.
+    /// Append a pair. Blank lines separate pairs for readability — they are not
+    /// syntax. `Pair.line` is the 1-based line number the `<` marker will have
+    /// once rendered, so replay diagnostics name real lines.
     pub fn push_pair(&mut self, src: impl Into<String>, dst: impl Into<String>) {
         if !self.lines.is_empty() {
             self.lines.push(Line::Comment(String::new()));
@@ -240,8 +242,8 @@ impl PlanFile {
         let mut drop = vec![false; self.pairs.len()];
         for (idx, p) in self.pairs.iter().enumerate() {
             if prune_missing {
-                let (dir, name) = split_rel(&p.src);
-                let present = disk.get(dir).map(|s| s.contains(name)).unwrap_or(false);
+                let sp = relpath::split(&p.src);
+                let present = disk.get(sp.dir()).map(|s| s.contains(sp.name())).unwrap_or(false);
                 if !present {
                     drop[idx] = true;
                     rep.missing += 1;
@@ -279,14 +281,6 @@ impl PlanFile {
             self.pairs = pairs;
         }
         rep
-    }
-}
-
-/// Split a base-relative path into (dir, name); no slash → ("", whole).
-pub(crate) fn split_rel(rel: &str) -> (&str, &str) {
-    match rel.rfind('/') {
-        Some(i) => (&rel[..i], &rel[i + 1..]),
-        None => ("", rel),
     }
 }
 
@@ -447,13 +441,6 @@ mod tests {
         assert!(o.file.pairs.is_empty());
         assert_eq!(o.file.render(), "");
         assert!(!o.file.changed());
-    }
-
-    #[test]
-    fn split_rel_helper() {
-        assert_eq!(split_rel("a.jpg"), ("", "a.jpg"));
-        assert_eq!(split_rel("docs/c.jpg"), ("docs", "c.jpg"));
-        assert_eq!(split_rel("a/b/c.jpg"), ("a/b", "c.jpg"));
     }
 
     #[test]

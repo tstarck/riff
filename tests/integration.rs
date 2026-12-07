@@ -1,4 +1,4 @@
-//! End-to-end tests against the real binary (PLAN §13).
+//! End-to-end tests against the real binary
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -549,6 +549,30 @@ fn scan_excludes_riff_namespace_and_active_plan_file() {
     );
     assert!(s.contains("a.JPG"), "{s}");
     assert!(!s.contains("MYPLAN.TXT"), "active plan file excluded: {s}");
+    // Same exclusion for a plan file in a nested subdirectory (regression:
+    // the path was split at the first slash, so plan files below the first
+    // level were not excluded).
+    let sub = d.join("docs/sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    touch(&sub.join("n.JPG"));
+    touch(&sub.join("NESTPLAN.TXT"));
+    let s = dry_run(
+        &d,
+        &[
+            "exec",
+            "--dry-run",
+            "--plan-file",
+            "docs/sub/NESTPLAN.TXT",
+            "-d",
+            "docs/sub",
+            "lowercase",
+        ],
+    );
+    assert!(s.contains("n.JPG"), "{s}");
+    assert!(
+        !s.contains("NESTPLAN.TXT"),
+        "nested active plan file excluded: {s}"
+    );
 }
 
 #[test]

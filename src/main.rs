@@ -7,6 +7,7 @@ mod name;
 mod order;
 mod output;
 mod planfile;
+mod relpath;
 mod rename;
 mod scan;
 
@@ -105,15 +106,6 @@ impl Req {
     }
 }
 
-/// `dir/name`, or plain `name` in the base dir.
-fn relp(dir: &str, name: &str) -> String {
-    if dir.is_empty() {
-        name.to_string()
-    } else {
-        format!("{dir}/{name}")
-    }
-}
-
 /// Display of a base-relative dir (`""` = the base dir itself).
 fn show_dir(dir: &str) -> &str {
     if dir.is_empty() { "(base dir)" } else { dir }
@@ -121,7 +113,7 @@ fn show_dir(dir: &str) -> &str {
 
 /// The result of the scan pipeline
 struct ScanOutcome {
-    /// Scan base: CWD (§11).
+    /// Scan base: CWD
     base: PathBuf,
     /// Absolute plan-file path (CWD- or absolute-given).
     plan_path: PathBuf,
@@ -138,8 +130,8 @@ fn plan_path(base: &Path, global: &cli::Global) -> PathBuf {
     }
 }
 
-/// Scan the requested roots, run the hygiene pass on the entries, parse
-/// the DSL, apply the filters. §10.1/§10.2.1 failures → 1; bad DSL → 2.
+/// Scan requested roots, run hygiene pass on the entries, parse DSL, and apply
+/// filters.
 fn pipeline(
     cli: &cli::Cli,
     out: &output::Out,
@@ -155,7 +147,7 @@ fn pipeline(
     } else {
         scan_args.dirs.iter().map(|d| base.join(d)).collect()
     };
-    // §10.2.1: roots must exist and be directories, before any other work.
+    // Roots must exist and be directories, before any other work.
     for r in &roots {
         if !r.is_dir() {
             return Err(MainError::fail(format!(
@@ -184,8 +176,8 @@ fn pipeline(
         base.display()
     ));
 
-    // §10.1 hygiene pass on scan pairs (the on-disk names that will be
-    // renamed): collect errors, report all together.
+    // Hygiene pass on scan pairs (the on-disk names that will be renamed):
+    // collect errors, report all together.
     let mut errs = Vec::new();
     for p in &sr.pairs {
         match name::check(p.src_name()) {
@@ -254,12 +246,11 @@ fn ensure_writable(path: &Path, force: bool) -> Result<(), MainError> {
     }
 }
 
-/// Report one ordered plan step (dry-run printing and `exec`'s
-/// pre-rename report share this shape). At level 0 (`-q`) the pair
-/// listing is still the payload for `--dry-run` (§10.4); temp steps are
-/// level ≥ 2 detail either way.
+/// Report one ordered plan step (dry-run printing and pre-rename report share
+/// this shape). At level 0 (`-q`) the pair listing is still the payload for
+/// `--dry-run`.
 fn report_step(out: &output::Out, i: usize, s: &order::Step) {
-    let (f, t) = (relp(&s.dir, &s.from), relp(&s.dir, &s.to));
+    let (f, t) = (relpath::join(&s.dir, &s.from), relpath::join(&s.dir, &s.to));
     match s.kind {
         order::Kind::Normal => {
             if out.level() >= 1 {
@@ -272,10 +263,10 @@ fn report_step(out: &output::Out, i: usize, s: &order::Step) {
     }
 }
 
-/// §10.2 checks, all before any rename: name legality, the plan-file
-/// guard, duplicate sources/targets, foreign targets (force demotes),
-/// case-only warnings. Failures are collected and reported together;
-/// on success returns dir → `order::Pair` for `order::order`.
+/// Check before any rename: name legality, the plan-file guard, duplicate
+/// sources/targets, foreign targets (force demotes), case-only warnings.
+/// Failures are collected and reported together; on success returns dir →
+/// `order::Pair` for `order::order`.
 fn validate(
     out: &output::Out,
     base: &Path,
@@ -308,14 +299,13 @@ fn validate(
         let mut src_seen: BTreeSet<String> = BTreeSet::new();
         for r in rs {
             let (s, d) = (r.sname(), r.dname());
-            let (sr, dr) = (relp(dir, s), relp(dir, d));
+            let (sr, dr) = (relpath::join(dir, s), relpath::join(dir, d));
             if s.is_empty() || d.is_empty() || s == "." || s == ".." || d == "." || d == ".." {
                 errs.push(format!("{}invalid name: {} → {}", r.site(), sr, dr));
                 continue;
             }
-            // §9.1: renames never cross directory boundaries.
-            let ddir = r.dst.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-            if ddir != *dir {
+            // Renames must never cross directory boundaries.
+            if relpath::split(&r.dst).dir() != *dir {
                 errs.push(format!(
                     "{}{} and {} are in different directories",
                     r.site(),
@@ -333,7 +323,7 @@ fn validate(
             match dst_seen.get(&fold(d)) {
                 Some((pd, os)) => {
                     if cs && d != pd {
-                        // legal here; latent collision elsewhere (§10.2.5b)
+                        // Legal here; latent collision elsewhere
                         out.warn(&format!(
                             "{}{}: differs from {}'s target only in case",
                             r.site(),
@@ -385,7 +375,7 @@ fn validate(
 
 /// A filter result as a requested rename: base-relative src and dst.
 fn req_from_pair(p: &filter::RenamePair) -> Req {
-    Req::new(p.src.clone(), p.dst.clone(), None)
+    Req::new(p.src.to_string(), p.dst.to_string(), None)
 }
 
 /// plan: pipeline → validate → write plan file → exec editor
@@ -537,12 +527,7 @@ fn cmd_prune(cli: &cli::Cli, out: &output::Out, p: &cli::Plan) -> Result<(), Mai
     let dirs: BTreeSet<String> = pf
         .pairs
         .iter()
-        .map(|p| {
-            p.src
-                .rsplit_once('/')
-                .map(|(d, _)| d.to_string())
-                .unwrap_or_default()
-        })
+        .map(|p| relpath::split(&p.src).dir().to_string())
         .collect();
     let disk = rename::dir_names(&base, &dirs)
         .map_err(|e| MainError::fail(format!("reading directories: {e}")))?;
@@ -616,8 +601,8 @@ fn cmd_plan_continue(cli: &cli::Cli, out: &output::Out, p: &cli::Plan) -> Result
         .pairs
         .iter()
         .map(|p| filter::RenamePair {
-            src: p.src.clone(),
-            dst: p.dst.clone(),
+            src: relpath::split(&p.src),
+            dst: relpath::split(&p.dst),
         })
         .collect();
     let program =
@@ -633,12 +618,8 @@ fn cmd_plan_continue(cli: &cli::Cli, out: &output::Out, p: &cli::Plan) -> Result
     let mut dirs: BTreeSet<String> = BTreeSet::new();
     dirs.insert(String::new());
     for r in &filtered.results {
-        if let Some((d, _)) = r.src.rsplit_once('/') {
-            dirs.insert(d.to_string());
-        }
-        if let Some((d, _)) = r.dst.rsplit_once('/') {
-            dirs.insert(d.to_string());
-        }
+        dirs.insert(r.src.dir().to_string());
+        dirs.insert(r.dst.dir().to_string());
     }
     let disk = rename::dir_names(&base, &dirs)
         .map_err(|e| MainError::fail(format!("reading directories: {e}")))?;
@@ -646,7 +627,7 @@ fn cmd_plan_continue(cli: &cli::Cli, out: &output::Out, p: &cli::Plan) -> Result
         .results
         .iter()
         .zip(&po.file.pairs)
-        .map(|(r, p)| Req::new(r.src.clone(), r.dst.clone(), Some(p.line)))
+        .map(|(r, p)| Req::new(r.src.to_string(), r.dst.to_string(), Some(p.line)))
         .collect();
     let mut probe = fsprobe::FsProbe::new();
     validate(out, &base, &reqs, &disk, &mut probe, cli.global.force, &pp)?;
@@ -654,7 +635,7 @@ fn cmd_plan_continue(cli: &cli::Cli, out: &output::Out, p: &cli::Plan) -> Result
     // numbers and layout survive untouched.
     let mut pf = po.file;
     for (p, r) in pf.pairs.iter_mut().zip(&filtered.results) {
-        p.dst = r.dst.clone();
+        p.dst = r.dst.to_string();
     }
     let editor = if p.edit { editor_or_warn(out) } else { None };
     let changed = filtered
@@ -691,8 +672,7 @@ fn cmd_plan_continue(cli: &cli::Cli, out: &output::Out, p: &cli::Plan) -> Result
     Ok(())
 }
 
-/// `apply`: parse the plan file, classify pairs by replay (§9.4), order,
-/// execute. Deletes the plan file on success (unless `-k`).
+/// `apply`: parse the plan file, classify pairs by replay, order, execute.
 fn cmd_apply(cli: &cli::Cli, out: &output::Out, a: &cli::Apply) -> Result<(), MainError> {
     let cwd = std::env::current_dir()
         .map_err(|e| MainError::fail(format!("cannot determine CWD: {e}")))?;
@@ -729,12 +709,8 @@ fn cmd_apply(cli: &cli::Cli, out: &output::Out, a: &cli::Apply) -> Result<(), Ma
     let mut dirs: BTreeSet<String> = BTreeSet::new();
     dirs.insert(String::new());
     for p in &po.file.pairs {
-        if let Some((d, _)) = p.src.rsplit_once('/') {
-            dirs.insert(d.to_string());
-        }
-        if let Some((d, _)) = p.dst.rsplit_once('/') {
-            dirs.insert(d.to_string());
-        }
+        dirs.insert(relpath::split(&p.src).dir().to_string());
+        dirs.insert(relpath::split(&p.dst).dir().to_string());
     }
     let disk = rename::dir_names(&base, &dirs)
         .map_err(|e| MainError::fail(format!("reading directories: {e}")))?;
@@ -761,8 +737,8 @@ fn cmd_apply(cli: &cli::Cli, out: &output::Out, a: &cli::Apply) -> Result<(), Ma
                 p.line, p.src, p.dst
             )),
         }
-        let (ddir, dname) = planfile::split_rel(&p.dst);
-        if ddir.is_empty() && dname == plan_name {
+        let dp = relpath::split(&p.dst);
+        if dp.dir().is_empty() && dp.name() == plan_name {
             errs.push(format!("line {}: dst is the plan file: {}", p.line, p.dst));
         }
     }
@@ -777,12 +753,12 @@ fn cmd_apply(cli: &cli::Cli, out: &output::Out, a: &cli::Apply) -> Result<(), Ma
     }
     let mut pairs_by_dir: BTreeMap<String, Vec<order::Pair>> = BTreeMap::new();
     for p in &kept {
-        let (dir, sname) = planfile::split_rel(&p.src);
-        let (_, dname) = planfile::split_rel(&p.dst);
+        let sp = relpath::split(&p.src);
+        let dp = relpath::split(&p.dst);
         pairs_by_dir
-            .entry(dir.to_string())
+            .entry(sp.dir().to_string())
             .or_default()
-            .push(order::Pair::new(sname, dname));
+            .push(order::Pair::new(sp.name(), dp.name()));
     }
     let plan = order::order(&pairs_by_dir, &disk, cli.global.force)
         .map_err(|e| MainError::fail(e.to_string()))?;

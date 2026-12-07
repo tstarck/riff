@@ -1,4 +1,4 @@
-//! Plan-file replay (§9.4) and step execution (§9.5).
+//! Plan-file replay and step execution
 //!
 //! `replay` classifies each requested pair against the *current* disk state
 //! so an interrupted `apply` resumes instead of erroring:
@@ -22,9 +22,10 @@ use std::path::{Path, PathBuf};
 
 use crate::order::{Kind, Plan, Step};
 use crate::output::Out;
-use crate::planfile::{self, Pair as FilePair};
+use crate::planfile::Pair as FilePair;
+use crate::relpath;
 
-/// One pair's replay class (§9.4).
+/// One replay class of a pair
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairClass {
     /// Both present (or dst is itself a pair src) — rename as planned.
@@ -35,8 +36,7 @@ pub enum PairClass {
     Stale,
     /// src present, dst present and not a pair src: foreign target.
     Collision,
-    /// src and dst live in different directories: validation error
-    /// (renames never cross boundaries, §9.1).
+    /// src and dst in different directories causes a validation error
     CrossBoundary,
 }
 
@@ -51,26 +51,26 @@ pub fn replay(
     // by the ordered plan, so a present dst is not a collision.
     let mut srcs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for p in pairs {
-        let (dir, name) = planfile::split_rel(&p.src);
-        srcs.entry(dir.to_string())
+        let sp = relpath::split(&p.src);
+        srcs.entry(sp.dir().to_string())
             .or_default()
-            .insert(name.to_string());
+            .insert(sp.name().to_string());
     }
 
     pairs
         .iter()
         .map(|p| {
-            let (sdir, sname) = planfile::split_rel(&p.src);
-            let (ddir, dname) = planfile::split_rel(&p.dst);
-            if sdir != ddir {
+            let sp = relpath::split(&p.src);
+            let dp = relpath::split(&p.dst);
+            if sp.dir() != dp.dir() {
                 return PairClass::CrossBoundary;
             }
-            let on_disk = disk.get(sdir).cloned().unwrap_or_default();
-            let s = on_disk.contains(sname);
-            let d = on_disk.contains(dname);
+            let on_disk = disk.get(sp.dir()).cloned().unwrap_or_default();
+            let s = on_disk.contains(sp.name());
+            let d = on_disk.contains(dp.name());
             let d_is_src = srcs
-                .get(sdir)
-                .map(|set| set.contains(dname))
+                .get(sp.dir())
+                .map(|set| set.contains(dp.name()))
                 .unwrap_or(false);
             match (s, d) {
                 (false, true) => PairClass::Skipped,
@@ -122,8 +122,8 @@ fn full(base: &Path, dir: &str, name: &str) -> PathBuf {
     }
 }
 
-/// Execution stopped at a step (§9.5). The caller keeps the plan file and
-/// exits 1; replay (§9.4) makes a retry resume, not restart.
+/// Execution stopped at a step. The caller keeps the plan file and exits 1;
+/// replay makes a retry resume, not restart.
 #[derive(Debug)]
 pub enum ExecError {
     /// `fs::rename` failed.
@@ -195,16 +195,16 @@ impl std::fmt::Display for ExecError {
 
 impl std::error::Error for ExecError {}
 
-/// Execute the ordered plan on disk (§9.5): rename, verify, next. Stops at
-/// the first failure. Returns the number of requested pairs completed:
-/// every Normal step plus each cycle's final TempOut (a cycle's first pair
-/// is moved by TempIn + TempOut, so its TempIn alone completes nothing).
+/// Execute the ordered plan on disk: rename, verify, next. Stops at the first
+/// failure. Returns the number of requested pairs completed: every Normal step
+/// plus each cycle's final TempOut (a cycle's first pair is moved by TempIn +
+/// TempOut, so its TempIn alone completes nothing).
 pub fn execute(base: &Path, plan: &Plan, out: &Out) -> Result<usize, ExecError> {
     let mut renamed = 0usize;
     for (i, step) in plan.steps.iter().enumerate() {
         let from = full(base, &step.dir, &step.from);
         let to = full(base, &step.dir, &step.to);
-        // Report before renaming: a failure shows progress (§12).
+        // Report before renaming: a failure shows progress
         match step.kind {
             Kind::Normal => out.rename_report(Some(i), &rel_path(step), &rel_to(step)),
             _ => out.temp_report(i, &rel_path(step), &rel_to(step)),

@@ -1,4 +1,4 @@
-//! Counter formatting: plain/zero-padded decimal, ordinals, Roman numerals.
+//! Counter formatting: plain/zero-padded decimal, ordinals, Roman numerals
 //!
 //! The counter index itself (scope-local 1..n, see dsl.rs/main.rs) is
 //! decided by the caller; this module only formats a value.
