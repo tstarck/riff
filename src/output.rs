@@ -1,8 +1,11 @@
-//! Levelled output: verbosity, ANSI colour gating, column-aware truncation.
+//! Levelled output: verbosity, ANSI colour gating, column-aware truncation
 //!
-//! errors/warnings → stderr, info and above → stdout. Colours are on when
-//! the relevant stream is a TTY and not disabled by `--no-color`,
-//! `RIFF_NO_COLOR` or `NO_COLOR`. stdout and stderr are gated independently.
+//! Outputs:
+//!   errors/warnings → stderr
+//!   info and above → stdout
+//!
+//! Colours are on when the relevant stream is a TTY and not disabled by
+//! `--no-color`, `RIFF_NO_COLOR` or `NO_COLOR`.
 
 use std::io::IsTerminal;
 
@@ -108,7 +111,7 @@ impl Out {
         println!("{pad}→ {n}");
     }
 
-    /// Cycle-breaking temp step (§9.2), shown dimmed at level ≥ 2 only.
+    /// Cycle-breaking temp step, shown dimmed at level ≥ 2 only.
     pub fn temp_report(&self, idx: usize, from: &str, to: &str) {
         if self.level < 2 {
             return;

@@ -1,5 +1,5 @@
 use crate::counter::{CounterError, Fmt};
-use crate::dsl::{Program, Re, Scope, Step};
+use crate::dsl::{CaseHow, CaseWhat, Program, Re, Scope, Step};
 use crate::name::{self, NameError};
 use crate::relpath;
 use unicode_normalization::UnicodeNormalization;
@@ -144,10 +144,11 @@ enum Op {
     Delete {
         re: regex::Regex,
     },
-    Lower,
-    Upper,
-    Title {
-        per_word: bool,
+    Case {
+        how: CaseHow,
+        what: CaseWhat,
+        /// Title + custom `sep:`; `None` uses the default separator set.
+        sep: Option<regex::Regex>,
     },
     Squash,
 }
@@ -320,21 +321,7 @@ fn title_after_sep(name: &str, sep_re: &regex::Regex) -> String {
         .into_owned()
 }
 
-/// Legacy `tc=c`: capitalize the first char of each word only.
-fn title_words(name: &str, word_re: &regex::Regex) -> String {
-    word_re
-        .replace_all(name, |caps: &regex::Captures| {
-            let w = &caps[0];
-            let mut ch = w.chars();
-            let f = ch
-                .next()
-                .map(|c| c.to_uppercase().collect::<String>())
-                .unwrap_or_default();
-            let r: String = ch.collect();
-            format!("{f}{r}")
-        })
-        .into_owned()
-}
+
 
 /// Curated mappings for Latin chars with no canonical decomposition (the
 /// rest are handled by NFD → strip-Mn; see `decompose_strip`).
@@ -480,14 +467,40 @@ pub fn apply(
                 },
                 scope.as_ref(),
             ),
-            Step::Lower { scope } => (Op::Lower, scope.as_ref()),
-            Step::Upper { scope } => (Op::Upper, scope.as_ref()),
-            Step::Title { per_word, scope } => (
-                Op::Title {
-                    per_word: *per_word,
-                },
-                scope.as_ref(),
-            ),
+            Step::Case {
+                how,
+                what,
+                sep,
+                scope,
+            } => {
+                // Custom `sep:<chars>`: same shape as the default regex
+                // (one separator char, one word char), curated set replaced.
+                let sep = match sep {
+                    Some(s) => {
+                        let class: String = s
+                            .chars()
+                            .map(|c| regex::escape(&c.to_string()))
+                            .collect();
+                        let pat = format!("([{class}])({w})", w = r"\w");
+                        Some(
+                            regex::Regex::new(&pat).map_err(|source| FilterError::Regex {
+                                what: "case sep:".to_string(),
+                                pattern: pat,
+                                source,
+                            })?,
+                        )
+                    }
+                    None => None,
+                };
+                (
+                    Op::Case {
+                        how: *how,
+                        what: *what,
+                        sep,
+                    },
+                    scope.as_ref(),
+                )
+            }
             Step::Squash { scope } => (Op::Squash, scope.as_ref()),
         };
         steps.push(Compiled {
@@ -497,7 +510,6 @@ pub fn apply(
     }
 
     let sep_re = regex::Regex::new(r"([\s_,:;()\[\]-])(\w)").expect("static regex compiles");
-    let word_re = regex::Regex::new(r"\w+").expect("static regex compiles");
 
     let mut results: Vec<RenamePair> = Vec::with_capacity(pairs.len());
     let mut warnings: Vec<String> = Vec::new();
@@ -565,25 +577,24 @@ pub fn apply(
                         changed = true;
                     }
                 }
-                Op::Lower => {
-                    let new = name.to_lowercase();
-                    if new != name {
-                        name = new;
-                        changed = true;
-                    }
-                }
-                Op::Upper => {
-                    let new = name.to_uppercase();
-                    if new != name {
-                        name = new;
-                        changed = true;
-                    }
-                }
-                Op::Title { per_word } => {
-                    let new = if *per_word {
-                        title_words(&name, &word_re)
-                    } else {
-                        title_after_sep(&name, &sep_re)
+                Op::Case { how, what, sep } => {
+                    let case = |s: &str| match how {
+                        CaseHow::Lower => s.to_lowercase(),
+                        CaseHow::Upper => s.to_uppercase(),
+                        CaseHow::Title => {
+                            title_after_sep(s, sep.as_ref().unwrap_or(&sep_re))
+                        }
+                    };
+                    let new = match what {
+                        CaseWhat::All => case(&name),
+                        CaseWhat::Stem => {
+                            let (s, e) = name::split_ext(&name);
+                            format!("{}{}", case(s), e)
+                        }
+                        CaseWhat::Ext => {
+                            let (s, e) = name::split_ext(&name);
+                            format!("{}{}", s, case(e))
+                        }
                     };
                     if new != name {
                         name = new;
@@ -783,25 +794,69 @@ mod tests {
     // ---- case filters ----
 
     #[test]
-    fn lower_upper_unicode() {
-        let f = run(&["lowercase"], &["Straße.TXT"]).unwrap();
+    fn case_low_upper_unicode() {
+        let f = run(&["case", "low"], &["Straße.TXT"]).unwrap();
         assert_eq!(dsts(&f), vec!["straße.txt"]);
         // std maps ß → "SS" (Unicode case mapping, on the allow-list)
-        let f = run(&["uppercase"], &["straße"]).unwrap();
+        let f = run(&["case", "up"], &["straße"]).unwrap();
         assert_eq!(dsts(&f), vec!["STRASSE"]);
     }
 
     #[test]
-    fn titlecase_after_separator_default() {
-        let f = run(&["titlecase"], &["hello world_foo-bar (x)"]).unwrap();
+    fn case_title_after_separator_default() {
+        let f = run(&["case", "title"], &["hello world_foo-bar (x)"]).unwrap();
         assert_eq!(dsts(&f), vec!["Hello World_Foo-Bar (X)"]);
     }
 
     #[test]
-    fn titlecase_per_word_only() {
-        // `\w` includes `_`, so `world_foo` is one word (as in legacy Perl)
-        let f = run(&["titlecase", "c"], &["hello world_foo"]).unwrap();
-        assert_eq!(dsts(&f), vec!["Hello World_foo"]);
+    fn case_ext_and_stem_targets() {
+        // Last dot splits: `.tar` stays in the stem.
+        let f = run(&["case", "up", "ext"], &["photo.tar.gz"]).unwrap();
+        assert_eq!(dsts(&f), vec!["photo.tar.GZ"]);
+        let f = run(&["case", "up", "stem"], &["photo.tar.gz"]).unwrap();
+        assert_eq!(dsts(&f), vec!["PHOTO.TAR.gz"]);
+        let f = run(&["case", "low", "stem"], &["Photo.JPG"]).unwrap();
+        assert_eq!(dsts(&f), vec!["photo.JPG"]);
+    }
+
+    #[test]
+    fn case_no_extension_is_no_op_or_whole_name() {
+        // No extension: `ext` is a silent no-op, `stem` is the whole name.
+        let f = run(&["case", "up", "ext"], &["README"]).unwrap();
+        assert_eq!(dsts(&f), vec!["README"]);
+        let f = run(&["case", "up", "stem"], &["readme"]).unwrap();
+        assert_eq!(dsts(&f), vec!["README"]);
+        // A leading dot (hidden file) is not an extension.
+        let f = run(&["case", "up", "ext"], &[".hidden"]).unwrap();
+        assert_eq!(dsts(&f), vec![".hidden"]);
+        let f = run(&["case", "up", "stem"], &[".hidden"]).unwrap();
+        assert_eq!(dsts(&f), vec![".HIDDEN"]);
+    }
+
+    #[test]
+    fn case_title_part_and_sep() {
+        // Title respects the part selection.
+        let f = run(&["case", "title", "stem"], &["my photo.tar.gz"]).unwrap();
+        assert_eq!(dsts(&f), vec!["My Photo.tar.gz"]);
+        let f = run(&["case", "title", "ext"], &["my.photo.tar-gz"]).unwrap();
+        assert_eq!(dsts(&f), vec!["my.photo.tar-Gz"]);
+        // A custom sep set replaces the default (space no longer counts).
+        let f = run(&["case", "title", "sep:_-"], &["hello_world-foo"]).unwrap();
+        assert_eq!(dsts(&f), vec!["Hello_World-Foo"]);
+        let f = run(&["case", "title", "sep:_-"], &["hello world"]).unwrap();
+        assert_eq!(dsts(&f), vec!["Hello world"]);
+    }
+
+    #[test]
+    fn case_feeds_later_scope() {
+        // The scoped step sees the name as the preceding case step left
+        // it: the cached scope path is invalidated when the name changes.
+        let f = run(
+            &["case", "up", "for", "/.JPG/", "insert", "!", "@0"],
+            &["a.jpg", "b.png"],
+        )
+        .unwrap();
+        assert_eq!(dsts(&f), vec!["!A.JPG", "B.PNG"]);
     }
 
     // ---- squash ----
@@ -868,7 +923,7 @@ mod tests {
 
     #[test]
     fn regex_scope_matches_full_path() {
-        let f = run(&["for", "/docs/", "uppercase"], &["docs/a.jpg", "b.jpg"]).unwrap();
+        let f = run(&["for", "/docs/", "case", "up"], &["docs/a.jpg", "b.jpg"]).unwrap();
         assert_eq!(dsts(&f), vec!["A.JPG", "b.jpg"]);
     }
 
@@ -901,7 +956,7 @@ mod tests {
     fn scope_bind_is_single_filter() {
         // `for` binds only the next filter; the second is unscoped.
         let f = run(
-            &["for", "*.txt", "uppercase", "insert", "Z", "@0"],
+            &["for", "*.txt", "case", "up", "insert", "Z", "@0"],
             &["a.txt", "b.jpg"],
         )
         .unwrap();
@@ -910,7 +965,8 @@ mod tests {
 
     #[test]
     fn ignore_case_applies_to_scopes_and_regexes() {
-        let tokens: Vec<String> = vec!["for".into(), "*.JPG".into(), "uppercase".into()];
+        let tokens: Vec<String> =
+            vec!["for".into(), "*.JPG".into(), "case".into(), "up".into()];
         let prog = dsl::parse(&tokens).unwrap();
         let f = apply(&prog, &pairs(&["a.jpg", "b.png"]), true).unwrap();
         assert_eq!(dsts(&f), vec!["A.JPG", "b.png"]);
@@ -994,7 +1050,7 @@ mod tests {
     #[test]
     fn step_order_matters() {
         // lowercase then insert: insert sees the lowercased name length
-        let f = run(&["lowercase", "insert", "!", "@0"], &["ABC"]).unwrap();
+        let f = run(&["case", "low", "insert", "!", "@0"], &["ABC"]).unwrap();
         assert_eq!(dsts(&f), vec!["!abc"]);
     }
 }

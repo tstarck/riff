@@ -20,22 +20,20 @@ Riff is a powerful and safe file batch rename utility using filters and workflow
 
 ### Filters
 
-Filters are positional arguments, applied left to right to each file name. A filter name is matched exactly or by unique prefix (`ins` → `insert`); an ambiguous prefix (`u` → `update`/`uppercase`) is an error.
+Filters are positional arguments, applied left to right to each file name. A filter name is matched exactly or by unique prefix i.e. `ins` → `insert`.
 
-| Filter | Usage | Effect |
+| Filter | Arguments | Effect |
 | ------ | ----- | ------ |
-| `insert` | `insert TEXT [@POS] [pad:N] [ord] [roman] [from:N]` | Insert `TEXT` at `@POS` (default: end; negative counts from the end). `#` runs in `TEXT` are replaced by a counter that increments per renamed entry — `for *.jpg insert pic##` yields `pic1.jpg`, `pic2.jpg`, …; `pad:N` zero-pads, `ord` appends `st`/`nd`/`rd`/`th`, `roman` switches to roman numerals, `from:N` sets the start value. |
-| `delete` | `delete /PATTERN/` | Remove every match. |
-| `cut` | `cut START LEN` | Keep only the substring from `START` with length `LEN` (1-based). |
-| `update` | `update /PATTERN/ REPL` | Regex substitution. `$1`/`$name` group references are validated at parse time; an invalid reference is an error. |
-| `lowercase` | `lowercase` | Lowercase the name. |
-| `uppercase` | `uppercase` | Uppercase the name. |
-| `titlecase` | `titlecase [c]` | Uppercase the first char and the char after every separator (whitespace, `_ , : ; - ( ) [ ]`). With `c`, uppercase only the first char of each word. |
-| `squash` | `squash` | Transliterate Latin diacritics to ASCII (`café` → `cafe`); other scripts pass through unchanged. |
+| `insert` | `TEXT [@POS] [pad:N] [ord] [roman] [from:N]` | Insert `TEXT` at `@POS` (default: end; negative counts from the end). `#` runs in `TEXT` are replaced by a counter that increments per renamed entry — `for *.jpg insert pic##` yields `pic1.jpg`, `pic2.jpg`, …; `pad:N` zero-pads, `ord` appends `st`/`nd`/`rd`/`th`, `roman` switches to roman numerals, `from:N` sets the start value. |
+| `delete` | `/PATTERN/` | Remove every match. |
+| `cut` | `START LEN` | Keep only the substring from `START` with length `LEN` (1-based). |
+| `update` | `/PATTERN/ REPL` | Regex substitution. `$1`/`$name` group references are validated at parse time; an invalid reference is an error. |
+| `case` | `<up\|upper\|low\|lower\|title> [all\|stem\|ext] [sep:<chars>]` | Change capitalization of the filename `stem`, the `ext` (extension), or all of it (default). Case can be `upper`, `lower`, or `title`. Title case is applied to the first char and the char after every separator (whitespace, `_ , : ; ( ) [ ] -`). Use `sep:<chars>` to replace separator set. |
+| `squash` | - | Transliterate Latin diacritics to ASCII (`café` → `cafe`); other scripts pass through unchanged. |
 
 | Keyword | Usage | Effect |
 | ------- | ----- | ------ |
-| `for` | `for PATTERN FILTER` | Apply the next filter only to names matching `PATTERN` — a glob (which does not cross `/`), or a regex when wrapped in `/…/`. |
+| `for` | `PATTERN FILTER` | Apply the next filter only to names matching `PATTERN` — a glob (which does not cross `/`), or a regex when wrapped in `/…/`. |
 
 ### Plan file
 

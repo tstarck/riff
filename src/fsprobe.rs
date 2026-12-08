@@ -1,11 +1,10 @@
-//! Case-sensitivity probe (§10.3).
+//! File system case-sensitivity probe
 //!
 //! Per involved directory: create a lowercase probe file in the `.riff`
-//! namespace, then try to `create_new` its uppercase twin. If the
-//! uppercase name is already taken (by the lowercase file), the FS is
-//! case-insensitive. Results are cached by `st_dev` — a multi-directory
-//! plan can span mounts, but each device is probed at most once. Side
-//! effect: one transient file per probed directory, deleted immediately.
+//! namespace, then try to `create_new` its uppercase twin. If the uppercase
+//! name is already taken (by the lowercase file), the file system is
+//! case-insensitive. Results are cached.  Side effect: one transient file per
+//! probed directory, deleted immediately.
 
 use std::collections::BTreeMap;
 use std::io;

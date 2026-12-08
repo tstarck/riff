@@ -23,6 +23,22 @@ pub enum Scope {
     Glob(String),
 }
 
+/// Letter case method for `case`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseHow {
+    Upper,
+    Lower,
+    Title,
+}
+
+/// Which part of the name `case` acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseWhat {
+    All,
+    Stem,
+    Ext,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
     Insert {
@@ -48,14 +64,11 @@ pub enum Step {
         re: Re,
         scope: Option<Scope>,
     },
-    Lower {
-        scope: Option<Scope>,
-    },
-    Upper {
-        scope: Option<Scope>,
-    },
-    Title {
-        per_word: bool,
+    Case {
+        how: CaseHow,
+        what: CaseWhat,
+        /// Title only: separator character set replacing the default.
+        sep: Option<String>,
         scope: Option<Scope>,
     },
     Squash {
@@ -86,14 +99,12 @@ impl DslError {
 }
 
 pub const FILTER_NAMES: &[&str] = &[
+    "case",
     "cut",
     "delete",
     "insert",
-    "lowercase",
     "squash",
-    "titlecase",
     "update",
-    "uppercase",
 ];
 
 fn usage(name: &str) -> &'static str {
@@ -102,16 +113,14 @@ fn usage(name: &str) -> &'static str {
         "cut" => "cut START LEN",
         "update" => "update /PATTERN/ REPL",
         "delete" => "delete /PATTERN/",
-        "lowercase" => "lowercase",
-        "uppercase" => "uppercase",
-        "titlecase" => "titlecase [c]",
+        "case" => "case <up|upper|low|lower|title> [all|stem|ext] [sep:<chars>]",
         "squash" => "squash",
         _ => unreachable!(),
     }
 }
 
 /// Exact name wins; otherwise a unique prefix. Ambiguous → error listing
-/// candidates (`u` → “matches `update`, `uppercase`”).
+/// candidates (`c` → “matches `case`, `cut`”).
 fn resolve_name(tok: &str) -> Result<&'static str, DslError> {
     if let Some(n) = FILTER_NAMES.iter().find(|n| **n == tok) {
         return Ok(*n);
@@ -365,27 +374,89 @@ pub fn parse(tokens: &[String]) -> Result<Program, DslError> {
                 }
                 steps.push(Step::Delete { re, scope });
             }
-            "lowercase" | "uppercase" | "squash" => {
+            "squash" => {
                 if i < tokens.len() && !is_next_filter(&tokens[i]) {
                     return Err(DslError::new(format!(
-                        "{canon} takes no arguments; unexpected {}",
+                        "squash takes no arguments; unexpected {}",
                         tokens[i]
                     )));
                 }
-                steps.push(match canon {
-                    "lowercase" => Step::Lower { scope },
-                    "uppercase" => Step::Upper { scope },
-                    _ => Step::Squash { scope },
-                });
+                steps.push(Step::Squash { scope });
             }
-            "titlecase" => {
-                let per_word = if i < tokens.len() && tokens[i] == "c" {
-                    i += 1;
-                    true
-                } else {
-                    false
+            "case" => {
+                if i >= tokens.len() {
+                    return Err(DslError::new(format!(
+                        "case requires a method ({})",
+                        usage("case")
+                    )));
+                }
+                let (how, method) = match tokens[i].as_str() {
+                    "up" => (CaseHow::Upper, "up"),
+                    "upper" => (CaseHow::Upper, "upper"),
+                    "low" => (CaseHow::Lower, "low"),
+                    "lower" => (CaseHow::Lower, "lower"),
+                    "title" => (CaseHow::Title, "title"),
+                    other => {
+                        return Err(DslError::new(format!(
+                            "case method must be up/upper, low/lower, or title, got {other:?}"
+                        )))
+                    }
                 };
-                steps.push(Step::Title { per_word, scope });
+                i += 1;
+                let what = if i < tokens.len() {
+                    match tokens[i].as_str() {
+                        "all" => {
+                            i += 1;
+                            CaseWhat::All
+                        }
+                        "stem" => {
+                            i += 1;
+                            CaseWhat::Stem
+                        }
+                        "ext" => {
+                            i += 1;
+                            CaseWhat::Ext
+                        }
+                        _ => CaseWhat::All,
+                    }
+                } else {
+                    CaseWhat::All
+                };
+                let mut sep: Option<String> = None;
+                while i < tokens.len() {
+                    let t = tokens[i].clone();
+                    // A token that starts the next filter ends the options.
+                    if is_next_filter(&t) {
+                        break;
+                    }
+                    if how != CaseHow::Title {
+                        return Err(DslError::new(format!(
+                            "case {method} takes no options; unexpected {t:?}"
+                        )));
+                    }
+                    if let Some(s) = t.strip_prefix("sep:") {
+                        if s.is_empty() {
+                            return Err(DslError::new(
+                                "case sep: needs at least one character",
+                            ));
+                        }
+                        if sep.is_some() {
+                            return Err(DslError::new("case: sep: given twice"));
+                        }
+                        sep = Some(s.to_string());
+                    } else {
+                        return Err(DslError::new(format!(
+                            "case title: unknown option {t:?} (options: sep:<chars>)"
+                        )));
+                    }
+                    i += 1;
+                }
+                steps.push(Step::Case {
+                    how,
+                    what,
+                    sep,
+                    scope,
+                });
             }
             _ => unreachable!("resolve_name returned a non-canonical name"),
         }
@@ -393,13 +464,16 @@ pub fn parse(tokens: &[String]) -> Result<Program, DslError> {
     Ok(Program { steps })
 }
 
-/// Is this token the start of the *next* filter (used to stop argument
-/// consumption for zero-arg filters)? A bare token that resolves to a
-/// filter name ends the previous filter — but `insert`'s TEXT is consumed
-/// positionally, so this only guards the no-arg filters, where any
-/// following token is a stray argument.
+/// Is this token the start of the *next* filter step (used to stop
+/// argument consumption)? Zero-arg filters reject any following token,
+/// and `case` options end where the next step begins — including `for`,
+/// which starts a scoped step. A bare token that resolves to a filter
+/// name ends the previous filter — but `insert`'s TEXT is consumed
+/// positionally, so it is still taken as an argument there.
 fn is_next_filter(tok: &str) -> bool {
-    FILTER_NAMES.contains(&tok) || FILTER_NAMES.iter().any(|n| n.starts_with(tok))
+    tok == "for"
+        || FILTER_NAMES.contains(&tok)
+        || FILTER_NAMES.iter().any(|n| n.starts_with(tok))
 }
 
 #[cfg(test)]
@@ -416,22 +490,25 @@ mod tests {
         assert_eq!(resolve_name("del"), Ok("delete"));
         assert_eq!(resolve_name("squash"), Ok("squash"));
         assert_eq!(resolve_name("sq"), Ok("squash"));
-        assert_eq!(resolve_name("l"), Ok("lowercase"));
-        assert_eq!(resolve_name("t"), Ok("titlecase"));
+        assert_eq!(resolve_name("case"), Ok("case"));
+        assert_eq!(resolve_name("ca"), Ok("case"));
         assert_eq!(resolve_name("i"), Ok("insert"));
-        assert_eq!(resolve_name("c"), Ok("cut"));
-        assert!(resolve_name("up").is_err()); // ambiguous: update/uppercase
+        assert_eq!(resolve_name("cu"), Ok("cut"));
+        assert_eq!(resolve_name("u"), Ok("update")); // unique now that uppercase is gone
+        assert!(resolve_name("c").is_err()); // ambiguous: case/cut
+        assert!(resolve_name("l").is_err()); // lowercase is gone
+        assert!(resolve_name("t").is_err()); // titlecase is gone
         assert!(resolve_name("nope").is_err());
     }
 
     #[test]
     fn name_ambiguity() {
-        let e = resolve_name("u").unwrap_err();
-        assert!(e.to_string().contains("update"), "{}", e);
-        assert!(e.to_string().contains("uppercase"), "{}", e);
-        let e = resolve_name("up").unwrap_err();
-        assert!(e.to_string().contains("ambiguous"), "{}", e);
-        assert_eq!(resolve_name("uppe"), Ok("uppercase"));
+        let e = resolve_name("c").unwrap_err();
+        assert!(e.to_string().contains("case"), "{}", e);
+        assert!(e.to_string().contains("cut"), "{}", e);
+        // `u` was ambiguous (update/uppercase); only update remains.
+        assert_eq!(resolve_name("u"), Ok("update"));
+        assert_eq!(resolve_name("up"), Ok("update"));
         assert_eq!(resolve_name("upd"), Ok("update"));
         assert!(resolve_name("nope").is_err());
     }
@@ -560,36 +637,114 @@ mod tests {
         assert!(parse(&toks("delete /mlem/x/")).is_err());
 
         assert_eq!(
-            parse(&toks("lowercase")).unwrap().steps,
-            vec![Step::Lower { scope: None }]
+            parse(&toks("case low")).unwrap().steps,
+            vec![Step::Case {
+                how: CaseHow::Lower,
+                what: CaseWhat::All,
+                sep: None,
+                scope: None
+            }]
         );
-        assert_eq!(
-            parse(&toks("uppercase")).unwrap().steps,
-            vec![Step::Upper { scope: None }]
-        );
+        assert!(parse(&toks("case")).is_err()); // method missing
+
         assert_eq!(
             parse(&toks("squash")).unwrap().steps,
             vec![Step::Squash { scope: None }]
         );
         assert!(parse(&toks("squash x")).is_err());
+    }
 
-        let p = parse(&toks("titlecase")).unwrap();
-        assert_eq!(
-            p.steps,
-            vec![Step::Title {
-                per_word: false,
-                scope: None
-            }]
-        );
-        let p = parse(&toks("titlecase c")).unwrap();
-        assert_eq!(
-            p.steps,
-            vec![Step::Title {
-                per_word: true,
-                scope: None
-            }]
-        );
-        assert!(parse(&toks("titlecase x")).is_err());
+    #[test]
+    fn case_parse_matrix() {
+        // Method aliases; part and options default.
+        for (tok, how) in [
+            ("up", CaseHow::Upper),
+            ("upper", CaseHow::Upper),
+            ("low", CaseHow::Lower),
+            ("lower", CaseHow::Lower),
+            ("title", CaseHow::Title),
+        ] {
+            let p = parse(&toks(&format!("case {tok}"))).unwrap();
+            match &p.steps[0] {
+                Step::Case {
+                    how: h,
+                    what,
+                    sep,
+                    scope,
+                } => {
+                    assert_eq!(*h, how, "case {tok}");
+                    assert_eq!(*what, CaseWhat::All, "case {tok}");
+                    assert!(sep.is_none(), "case {tok}");
+                    assert!(scope.is_none(), "case {tok}");
+                }
+                _ => panic!("case {tok}"),
+            }
+        }
+        // Missing/bad method; methods are exact.
+        assert!(parse(&toks("case")).is_err());
+        assert!(parse(&toks("case shout")).is_err());
+        assert!(parse(&toks("case UP")).is_err());
+        // Part is positional.
+        let p = parse(&toks("case low stem")).unwrap();
+        match &p.steps[0] {
+            Step::Case { what, .. } => assert_eq!(*what, CaseWhat::Stem),
+            _ => panic!(),
+        }
+        let p = parse(&toks("case up ext")).unwrap();
+        match &p.steps[0] {
+            Step::Case { what, .. } => assert_eq!(*what, CaseWhat::Ext),
+            _ => panic!(),
+        }
+        let p = parse(&toks("case title all")).unwrap();
+        match &p.steps[0] {
+            Step::Case { what, sep, .. } => {
+                assert_eq!(*what, CaseWhat::All);
+                assert!(sep.is_none());
+            }
+            _ => panic!(),
+        }
+        // Title option.
+        let p = parse(&toks("case title sep:_-")).unwrap();
+        match &p.steps[0] {
+            Step::Case { sep, .. } => assert_eq!(sep.as_deref(), Some("_-")),
+            _ => panic!(),
+        }
+        let p = parse(&toks("case title stem sep:_")).unwrap();
+        match &p.steps[0] {
+            Step::Case { what, sep, .. } => {
+                assert_eq!(*what, CaseWhat::Stem);
+                assert_eq!(sep.as_deref(), Some("_"));
+            }
+            _ => panic!(),
+        }
+        // up/low take no options.
+        assert!(parse(&toks("case low word")).is_err());
+        assert!(parse(&toks("case up sep:_")).is_err());
+        assert!(parse(&toks("case lower foo")).is_err());
+        // Option errors.
+        assert!(parse(&toks("case title sep:_ sep:_")).is_err());
+        assert!(parse(&toks("case title sep:")).is_err());
+        assert!(parse(&toks("case title word")).is_err()); // removed option
+        assert!(parse(&toks("case title foo")).is_err());
+        // Options stop at the next step, `for` included.
+        let p = parse(&toks("case title sep:_ squash")).unwrap();
+        assert_eq!(p.steps.len(), 2);
+        match &p.steps[0] {
+            Step::Case { sep, .. } => assert_eq!(sep.as_deref(), Some("_")),
+            _ => panic!(),
+        }
+        let p = parse(&toks("case up for /x/ insert ! @0")).unwrap();
+        assert_eq!(p.steps.len(), 2);
+        match &p.steps[1] {
+            Step::Insert { scope, .. } => assert!(scope.is_some()),
+            _ => panic!(),
+        }
+        // Scope binds to case like any filter.
+        let p = parse(&toks("for /x/ case up")).unwrap();
+        match &p.steps[0] {
+            Step::Case { scope, .. } => assert!(scope.is_some()),
+            _ => panic!(),
+        }
     }
 
     #[test]

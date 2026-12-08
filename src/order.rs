@@ -1,33 +1,31 @@
-//! Per-directory rename ordering (plan §9): transfer graph → Kahn topo sort,
-//! cycles broken with one temp name each.
+//! Rename ordering
 //!
-//! Pure — no filesystem access, so the whole plan can be validated against a
-//! simulated name set (see tests).
+//! * transfer graph → Kahn topo sort
+//! * cycles broken with one temporary name each
+//! * pure — no filesystem access
 //!
-//! Within a directory each name is src at most once and dst at most once
-//! (checked defensively here; the same checks run in validation for better
-//! error sites). Dropping `src == dst` pairs, the remaining pairs form a
-//! functional graph whose components are chains and cycles: pair P depends
-//! on the pair Q whose src is P's dst (Q must vacate it first), so each node
-//! has in-degree ≤ 1 and at most one dependent. Kahn from the in-degree-0
-//! "leaves" gives chain order; what's left is pure cycles.
+//! Within a directory each name is src at most once and dst at most once.
+//! Dropping `src == dst` pairs, the remaining pairs form a functional graph
+//! whose components are chains and cycles: pair P depends on the pair Q whose
+//! src is P's dst (Q must vacate it first), so each node has in-degree ≤ 1 and
+//! at most one dependent. Kahn from the in-degree-0 "leaves" gives chain order;
+//! what's left is pure cycles.
 //!
-//! Cycle `n1→n2→…→nk→n1` (pair i is `n_i → n_{i+1}`, cyclically) is executed
-//! as:
+//! Cycle `n1→n2→…→nk→n1` is executed as:
+//!
 //! ```text
 //! 1.        n1 → T
 //! 2..k-1.   for i = k-1 down to 1: n_{i+1} → n_{i+2}   (pair i, 0-based)
 //! k+1.      T → n2
 //! ```
-//! i.e. after moving n1 aside, the pairs run from the end of the cycle back
-//! toward the start (each target just vacated), then T lands on n2. For
-//! k=2 this is exactly the plan's worked example `A→T, B→A, T→B`.
 //!
-//! Temp name: `.riff-tmp-<8 hex>` in that directory (inside the always-
-//! ignored `.riff` namespace), checked against the directory's node set and
-//! on-disk names, regenerated on collision. The hash seed is deterministic
-//! in (dir, cycle, counter), so a crashed `apply` replayed after a crash
-//! regenerates the same temp names.
+//! i.e. after moving n1 aside, the pairs run from the end of the cycle back
+//! toward the start (each target just vacated), then T lands on n2. For k=2
+//! this is exactly the plan's worked example `A→T, B→A, T→B`.
+//!
+//! Temporary name is `.riff-tmp-<8 hex>` i.e. inside the ignored `.riff`
+//! namespace.  The hash seed is deterministic in (dir, cycle, counter), so a
+//! crashed `apply` replayed after a crash regenerates the same temp names.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -81,8 +79,7 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// The plan §9.2 dry-run note, e.g. `2 cycles in 2 dirs → 3 temporary
-    /// steps inserted`. Empty string when nothing to note.
+    /// Dry-run note for a plan, or empty when nothing to note.
     pub fn note(&self) -> String {
         if self.cycles == 0 {
             String::new()

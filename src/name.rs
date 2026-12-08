@@ -1,14 +1,3 @@
-//! Name hygiene (D12).
-//!
-//! Two entry points:
-//! - `normalize`: for filter results (dst names) and plan-file names (§8.1)
-//!   — trims and returns the normalized name, which becomes the actual name.
-//! - `check`: for names that must keep their on-disk form (scan entries —
-//!   the real name that will be renamed) — same diagnostics, no rewriting.
-//!
-//! All comparisons elsewhere use the normalized form, so every check sees
-//! the same key.
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameError {
     Nul,
@@ -46,8 +35,8 @@ fn scan(name: &str) -> (Hygiene, String) {
     (h, trimmed.to_string())
 }
 
-/// For dst names and plan-file names: errors on NUL/newline/
-/// empty-after-trim, returns the trimmed name plus the diagnostics.
+/// For dst names and plan-file names: errors on NUL/newline/ empty-after-trim,
+/// returns the trimmed name plus the diagnostics.
 pub fn normalize(name: &str) -> Result<(String, Hygiene), NameError> {
     if name.contains('\0') {
         return Err(NameError::Nul);
@@ -62,8 +51,8 @@ pub fn normalize(name: &str) -> Result<(String, Hygiene), NameError> {
     Ok((t, h))
 }
 
-/// For names that must keep their on-disk form: same diagnostics, the
-/// original string is returned unchanged.
+/// For names that must keep their on-disk form: same diagnostics, the original
+/// string is returned unchanged.
 pub fn check(name: &str) -> Result<(String, Hygiene), NameError> {
     if name.contains('\0') {
         return Err(NameError::Nul);
@@ -76,6 +65,17 @@ pub fn check(name: &str) -> Result<(String, Hygiene), NameError> {
         return Err(NameError::Empty);
     }
     Ok((name.to_string(), h))
+}
+
+/// Split a name into stem and extension
+///
+/// Extension includes separating dot, so `stem + ext == name`.  A leading dot
+/// (hidden file) or a trailing dot does not separate an extension.
+pub fn split_ext(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(i) if i > 0 && i + 1 < name.len() => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    }
 }
 
 /// One warning line for a name with any hygiene issues.
@@ -146,6 +146,21 @@ mod tests {
         let (t, h) = check("  raw ").unwrap();
         assert_eq!(t, "  raw ");
         assert!(h.trimmed);
+    }
+
+    #[test]
+    fn split_ext_table() {
+        assert_eq!(split_ext("file.txt"), ("file", ".txt"));
+        assert_eq!(split_ext("a.TXT"), ("a", ".TXT"));
+        // last dot wins; earlier dots stay in the stem
+        assert_eq!(split_ext("a.b.txt"), ("a.b", ".txt"));
+        assert_eq!(split_ext("archive.tar.gz"), ("archive.tar", ".gz"));
+        // no dot at all
+        assert_eq!(split_ext("noext"), ("noext", ""));
+        // leading dot = hidden file, no extension
+        assert_eq!(split_ext(".hidden"), (".hidden", ""));
+        // trailing dot: nothing after it
+        assert_eq!(split_ext("a."), ("a.", ""));
     }
 
     #[test]

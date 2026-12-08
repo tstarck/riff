@@ -56,6 +56,23 @@ fn exec_renames_files() {
 }
 
 #[test]
+fn case_low_ext_scoped_end_to_end() {
+    let d = fresh("caseext");
+    touch(&d.join("photo.JPG")); // in scope: extension lowercased, stem untouched
+    touch(&d.join("photo2.jpg")); // in scope, already lowercase: unchanged
+    touch(&d.join("doc.TXT")); // out of scope: untouched
+    riff()
+        .args(["exec", "for", "*.JPG", "case", "low", "ext"])
+        .current_dir(&d)
+        .assert()
+        .success();
+    assert!(d.join("photo.jpg").is_file());
+    assert!(!d.join("photo.JPG").exists());
+    assert!(d.join("photo2.jpg").is_file(), "unchanged name is kept");
+    assert!(d.join("doc.TXT").is_file(), "out of scope must be untouched");
+}
+
+#[test]
 fn plan_then_apply_multi_dir() {
     let d = fresh("planapply");
     touch(&d.join("a.JPG"));
@@ -357,15 +374,19 @@ fn byte_sort_reverses_digit_order() {
 }
 
 #[test]
-fn case_only_rename_warns_on_case_sensitive_fs() {
+fn case_only_rename_is_silent_on_case_sensitive_fs() {
     let d = fresh("caseonly");
     touch(&d.join("img.JPG"));
+    // This test suite runs on a case-sensitive FS, where a case-only rename
+    // is a real rename: it executes, with no warning.
     riff()
-        .args(["exec", "--dry-run", "update", "/\\.JPG$/", ".jpg"])
+        .args(["exec", "update", "/\\.JPG$/", ".jpg"])
         .current_dir(&d)
         .assert()
         .success()
-        .stderr(contains("case-only rename"));
+        .stderr(predicates::str::is_empty());
+    assert!(d.join("img.jpg").is_file(), "case-only rename must execute");
+    assert!(!d.join("img.JPG").exists());
 }
 
 #[test]
@@ -466,7 +487,7 @@ fn plan_prune_garbage_plan_is_usage_error() {
 fn plan_prune_rejects_planning_args() {
     let d = fresh("pruneconf");
     riff()
-        .args(["plan", "--prune-missing", "lowercase"])
+        .args(["plan", "--prune-missing", "case", "low"])
         .current_dir(&d)
         .assert()
         .code(2)
@@ -488,7 +509,7 @@ fn plan_dry_run_outside_prune_is_usage_error() {
     let d = fresh("planndry");
     touch(&d.join("a.JPG"));
     riff()
-        .args(["plan", "-n", "lowercase"])
+        .args(["plan", "-n", "case", "low"])
         .current_dir(&d)
         .assert()
         .code(2)
@@ -512,12 +533,12 @@ fn dry_run(d: &Path, args: &[&str]) -> String {
 fn scan_excludes_riff_namespace_and_active_plan_file() {
     let d = fresh("scanexclude");
     touch(&d.join("a.JPG"));
-    touch(&d.join(".Secret.TXT")); // hidden; `lowercase` would change it
+    touch(&d.join(".Secret.TXT")); // hidden; `case low` would change it
     touch(&d.join(".riff-CACHE")); // plan-file namespace: always excluded
     touch(&d.join("MYPLAN.TXT")); // becomes the active plan file in run 3
     // Default scan: hidden files skipped, `.riff*` namespace skipped.
-    // `lowercase` changes every name here, so anything scanned would print.
-    let s = dry_run(&d, &["exec", "--dry-run", "lowercase"]);
+    // `case low` changes every name here, so anything scanned would print.
+    let s = dry_run(&d, &["exec", "--dry-run", "case", "low"]);
     assert!(s.contains("a.JPG"), "{s}");
     assert!(s.contains("MYPLAN.TXT"), "{s}");
     assert!(!s.contains(".Secret"), "hidden excluded by default: {s}");
@@ -526,7 +547,7 @@ fn scan_excludes_riff_namespace_and_active_plan_file() {
         ".riff namespace always excluded: {s}"
     );
     // --hidden includes hidden files but the `.riff*` namespace stays out.
-    let s = dry_run(&d, &["exec", "--dry-run", "--hidden", "lowercase"]);
+    let s = dry_run(&d, &["exec", "--dry-run", "--hidden", "case", "low"]);
     assert!(
         s.contains(".Secret.TXT"),
         "hidden included with --hidden: {s}"
@@ -544,7 +565,8 @@ fn scan_excludes_riff_namespace_and_active_plan_file() {
             "--dry-run",
             "--plan-file",
             "MYPLAN.TXT",
-            "lowercase",
+            "case",
+            "low",
         ],
     );
     assert!(s.contains("a.JPG"), "{s}");
@@ -565,7 +587,8 @@ fn scan_excludes_riff_namespace_and_active_plan_file() {
             "docs/sub/NESTPLAN.TXT",
             "-d",
             "docs/sub",
-            "lowercase",
+            "case",
+            "low",
         ],
     );
     assert!(s.contains("n.JPG"), "{s}");

@@ -263,6 +263,12 @@ fn report_step(out: &output::Out, i: usize, s: &order::Step) {
     }
 }
 
+/// Returns `true` when a rename changes only the letter case: on a
+/// case-insensitive file system rename would be a no-op.
+fn case_only_rename(s: &str, d: &str) -> bool {
+    s != d && s.to_lowercase() == d.to_lowercase()
+}
+
 /// Check before any rename: name legality, the plan-file guard, duplicate
 /// sources/targets, foreign targets (force demotes), case-only warnings.
 /// Failures are collected and reported together; on success returns dir →
@@ -341,7 +347,7 @@ fn validate(
                     dst_seen.insert(fold(d), (d.to_string(), sr.clone()));
                 }
             }
-            if cs && s != d && s.to_lowercase() == d.to_lowercase() {
+            if !cs && case_only_rename(s, d) {
                 out.warn(&format!(
                     "{}case-only rename (no-op on a case-insensitive FS): {sr} → {dr}",
                     r.site()
@@ -841,4 +847,20 @@ fn cmd_exec(cli: &cli::Cli, out: &output::Out, x: &cli::Exec) -> Result<(), Main
     };
     out.info(&format!("{n} file(s) renamed"));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::case_only_rename;
+
+    #[test]
+    fn case_only_predicate() {
+        assert!(case_only_rename("img.JPG", "img.jpg"));
+        assert!(case_only_rename("IMG", "img"));
+        // No change: not a rename at all.
+        assert!(!case_only_rename("img.JPG", "img.JPG"));
+        // A real rename: not case-only.
+        assert!(!case_only_rename("img.txt", "img.jpg"));
+        assert!(!case_only_rename("img.JPG", "photo.jpg"));
+    }
 }
