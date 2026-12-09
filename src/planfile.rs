@@ -1,17 +1,22 @@
 //! Plan file
 //!
-//! Line pair `< src` / `> dst` defines a rename; every other line is a comment.
-//! Comments are retained with their positions so a `plan -e` rewrite preserves
-//! user notes and stays byte-identical when nothing changed.
+//! A rename pair is a line starting with `<` immediately followed by a line
+//! starting with `>` like this:
 //!
-//! A pair is a line starting with `<` immediately followed by a line starting
-//! with `>`; exactly one space after the marker is stripped, and the remainder
-//! passes the hygiene pass — trimmed with a warning naming the line. Dangling
-//! `<` and orphan `>` are warnings with line numbers, never errors. NUL or
-//! empty-after-trim names are errors.
+//! ```
+//! < src
+//! > dst
+//! ```
 //!
-//! Paths in the file are relative to the plan file's directory (`base_dir`);
-//! the plan file is portable across CWDs.
+//! Exactly one space after the marker is stripped. The src name is preserved
+//! verbatim (sources are permissive), but the dst filename is trimmed from
+//! leading and trailing whitespace with a warning.  NUL or empty-after-trim
+//! names are errors on either side.
+//!
+//! Everything that is not a rename pair is a comment. Comments are retained
+//! with their positions at rewrites.
+//!
+//! Paths in the file are relative to the directory of the plan file.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -22,9 +27,9 @@ use crate::relpath;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pair {
-    /// Base-relative source name (normalized form).
+    /// Base-relative source name (verbatim).
     pub src: String,
-    /// Base-relative destination name (normalized form).
+    /// Base-relative destination name (normalized).
     pub dst: String,
     /// 1-based line number of the `<` marker.
     pub line: usize,
@@ -96,12 +101,32 @@ pub struct PlanFile {
     ends_with_newline: bool,
 }
 
-/// Strip the marker char and exactly one following space, then run the hygiene
-/// pass on the remainder.
-fn name_from(raw: &str, line: usize) -> Result<(String, Option<String>), PlanFileError> {
-    let raw = raw.strip_prefix(' ').unwrap_or(raw);
+/// Strip the marker char and exactly one following space.
+fn strip_marker(raw: &str) -> &str {
+    raw.strip_prefix(' ').unwrap_or(raw)
+}
+
+/// Dst name: strip the marker, then the hygiene pass — trimmed with a warning
+/// naming the line.
+fn dst_name_from(raw: &str, line: usize) -> Result<(String, Option<String>), PlanFileError> {
+    let raw = strip_marker(raw);
     match name::normalize(raw) {
         Ok((n, h)) => Ok((n, name::describe(h, raw))),
+        Err(e) => Err(PlanFileError {
+            line,
+            name: raw.to_string(),
+            reason: e,
+        }),
+    }
+}
+
+/// Src name: strip the marker, but keep the name verbatim — sources are
+/// permissive (a file may legitimately have leading/trailing whitespace), so
+/// hygiene issues are not reported. NUL/newline/empty-after-trim still error.
+fn src_name_from(raw: &str, line: usize) -> Result<String, PlanFileError> {
+    let raw = strip_marker(raw);
+    match name::check(raw) {
+        Ok((n, _)) => Ok(n),
         Err(e) => Err(PlanFileError {
             line,
             name: raw.to_string(),
@@ -131,11 +156,8 @@ pub fn parse(text: &str, base_dir: PathBuf) -> Result<ParseOutcome, PlanFileErro
         let ln = i + 1;
         if let Some(rest) = line.strip_prefix('<') {
             if i + 1 < raw_lines.len() && raw_lines[i + 1].starts_with('>') {
-                let (src, w) = name_from(rest, ln)?;
-                if let Some(w) = w {
-                    warnings.push(format!("line {ln}: {w}"));
-                }
-                let (dst, w) = name_from(&raw_lines[i + 1][1..], ln + 1)?;
+                let src = src_name_from(rest, ln)?;
+                let (dst, w) = dst_name_from(&raw_lines[i + 1][1..], ln + 1)?;
                 if let Some(w) = w {
                     warnings.push(format!("line {}: {w}", ln + 1));
                 }
@@ -315,22 +337,19 @@ mod tests {
     }
 
     #[test]
-    fn extra_leading_space_trimmed_with_warning() {
+    fn src_whitespace_preserved_dst_trimmed() {
         let o = p("<  a.jpg \n>  b.jpg\n").unwrap();
-        assert_eq!(o.file.pairs[0].src, "a.jpg");
+        // src keeps its whitespace verbatim (leading + trailing); dst is trimmed.
+        assert_eq!(o.file.pairs[0].src, " a.jpg ");
         assert_eq!(o.file.pairs[0].dst, "b.jpg");
-        assert_eq!(o.warnings.len(), 2);
+        // Only the dst line warns; src whitespace is legitimate and silent.
+        assert_eq!(o.warnings.len(), 1);
         assert!(
-            o.warnings[0].starts_with("line 1: name"),
+            o.warnings[0].starts_with("line 2: name"),
             "{}",
             o.warnings[0]
         );
-        assert!(
-            o.warnings[1].starts_with("line 2: name"),
-            "{}",
-            o.warnings[1]
-        );
-        // normalized form differs from the raw text → rewrite would change it
+        // dst was normalized (the `>  b.jpg` line differs) → rewrite changes it.
         assert!(o.file.changed());
     }
 

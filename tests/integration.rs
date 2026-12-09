@@ -73,6 +73,28 @@ fn case_low_ext_scoped_end_to_end() {
 }
 
 #[test]
+fn whitespace_src_survives_plan_roundtrip() {
+    let d = fresh("wsrc");
+    // Sources are permissive (item 9): leading/trailing whitespace in a source
+    // name is preserved, so such files can still be planned and renamed.
+    // Hygiene (trimming) applies to the destination only.
+    touch(&d.join("  lead.txt"));
+    touch(&d.join("trail.txt "));
+    riff()
+        .args(["plan", "case", "up"])
+        .current_dir(&d)
+        .assert()
+        .success();
+    // Before src names were preserved, apply trimmed them back and failed with
+    // "plan is stale"; now it finds the sources and renames them.
+    riff().arg("apply").current_dir(&d).assert().success();
+    assert!(d.join("LEAD.TXT").is_file());
+    assert!(d.join("TRAIL.TXT").is_file());
+    assert!(!d.join("  lead.txt").exists());
+    assert!(!d.join("trail.txt ").exists());
+}
+
+#[test]
 fn plan_then_apply_multi_dir() {
     let d = fresh("planapply");
     touch(&d.join("a.JPG"));

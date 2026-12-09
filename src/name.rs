@@ -17,7 +17,7 @@ impl std::fmt::Display for NameError {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Hygiene {
-    /// Leading/trailing whitespace was present (and removed by normalize).
+    /// Leading/trailing whitespace is present.
     pub trimmed: bool,
     /// Contains whitespace other than U+0020 (tab, NBSP, U+2000–200A, …).
     pub odd_whitespace: bool,
@@ -82,7 +82,7 @@ pub fn split_ext(name: &str) -> (&str, &str) {
 pub fn describe(h: Hygiene, name: &str) -> Option<String> {
     let mut issues = Vec::new();
     if h.trimmed {
-        issues.push("leading/trailing whitespace (trimmed)".to_string());
+        issues.push("leading/trailing whitespace".to_string());
     }
     if h.odd_whitespace {
         issues.push("non-space whitespace".to_string());
@@ -171,7 +171,7 @@ mod tests {
             double_space: false,
         };
         let d = describe(h, " x ").unwrap();
-        assert!(d.contains("whitespace (trimmed)"));
+        assert!(d.contains("leading/trailing whitespace"));
         assert!(d.contains("non-space whitespace"));
         assert!(!d.contains("multiple"));
         assert!(describe(Hygiene::default(), "x").is_none());

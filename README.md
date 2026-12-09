@@ -112,8 +112,8 @@ The `-f` flag can be used to force overwrite existing files, but by default Riff
 
 ### Name hygiene
 
-- Filter results and plan file names are normalized: leading/trailing whitespace is trimmed, with a warning naming the file.
-- Unusual whitespace (tabs, non-breaking spaces) and multiple adjacent spaces in a name produce a warning.
+- Source filenames are permissive: everything except NUL and newlines are accepted verbatim.
+- Destination filenames are trimmed of leading/trailing whitespace. Unusual whitespace (tabs, non-breaking spaces) and multiple adjacent spaces also produce a warning.
 - A filter result containing a path separator is an error: filters rename within a directory, they never move files between directories.
 
 ### Scanning and sorting
