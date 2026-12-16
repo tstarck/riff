@@ -8,7 +8,7 @@
 //!
 //! Argument positions are filter-specific, so a bare token that happens to be a
 //! filter name is still taken as an argument when the filter expects one there
-//! (`insert update` inserts the literal `update`).
+//! (`insert update @0` inserts the literal `update`).
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Re {
@@ -43,7 +43,7 @@ pub enum CaseWhat {
 pub enum Step {
     Insert {
         text: String,
-        pos: Option<i64>,
+        at: InsertAt,
         pad: Option<usize>,
         ord: bool,
         roman: bool,
@@ -73,6 +73,17 @@ pub enum Step {
     Squash {
         scope: Option<Scope>,
     },
+}
+
+/// Where `insert` happens.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InsertAt {
+    /// Static 0-based char offset; negative counts from the end.
+    Static(i64),
+    /// Right after the first match of the pattern.
+    After(Re),
+    /// Right before the first match of the pattern.
+    Before(Re),
 }
 
 /// The continuous string of characters a `cut` removes — one of the two token forms.
@@ -120,7 +131,9 @@ pub const FILTER_NAMES: &[&str] = &[
 
 fn usage(name: &str) -> &'static str {
     match name {
-        "insert" => "insert TEXT [@POS] [pad:N] [ord] [roman] [from:N]",
+        "insert" => {
+            "insert TEXT (@POS | after|before /PATTERN/) [pad:N] [ord] [roman] [from:N]"
+        }
         "cut" => "cut A+B | cut A..B",
         "update" => "update /PATTERN/ REPL",
         "delete" => "delete /PATTERN/",
@@ -336,11 +349,33 @@ pub fn parse(tokens: &[String]) -> Result<Program, DslError> {
                 }
                 let text = tokens[i].clone();
                 i += 1;
-                let mut pos = None;
-                if i < tokens.len() && tokens[i].starts_with('@') {
-                    pos = Some(parse_pos(&tokens[i])?);
+                let at = if i < tokens.len() && tokens[i].starts_with('@') {
+                    let p = parse_pos(&tokens[i])?;
                     i += 1;
-                }
+                    InsertAt::Static(p)
+                } else if i < tokens.len() && (tokens[i] == "after" || tokens[i] == "before") {
+                    let before = tokens[i] == "before";
+                    let dir = if before { "before" } else { "after" };
+                    i += 1;
+                    if i >= tokens.len() || !tokens[i].starts_with('/') {
+                        return Err(DslError::new(format!(
+                            "insert: {dir} needs a /PATTERN/ ({})",
+                            usage("insert")
+                        )));
+                    }
+                    let re = parse_re_required(&tokens[i], &format!("insert {dir} pattern"))?;
+                    i += 1;
+                    if before {
+                        InsertAt::Before(re)
+                    } else {
+                        InsertAt::After(re)
+                    }
+                } else {
+                    return Err(DslError::new(format!(
+                        "insert requires a position ({})",
+                        usage("insert")
+                    )));
+                };
                 let mut pad = None;
                 let mut ord = false;
                 let mut roman = false;
@@ -373,7 +408,7 @@ pub fn parse(tokens: &[String]) -> Result<Program, DslError> {
                 }
                 steps.push(Step::Insert {
                     text,
-                    pos,
+                    at,
                     pad,
                     ord,
                     roman,
@@ -575,12 +610,12 @@ mod tests {
 
     #[test]
     fn insert_variants() {
-        let p = parse(&toks("insert pic#")).unwrap();
+        let p = parse(&toks("insert pic# @0")).unwrap();
         assert_eq!(
             p.steps,
             vec![Step::Insert {
                 text: "pic#".into(),
-                pos: None,
+                at: InsertAt::Static(0),
                 pad: None,
                 ord: false,
                 roman: false,
@@ -592,7 +627,7 @@ mod tests {
         match &p.steps[0] {
             Step::Insert {
                 text,
-                pos,
+                at,
                 pad,
                 ord,
                 roman,
@@ -600,7 +635,7 @@ mod tests {
                 scope,
             } => {
                 assert_eq!(text, "pic#");
-                assert_eq!(*pos, Some(-1));
+                assert_eq!(*at, InsertAt::Static(-1));
                 assert_eq!(*pad, Some(2));
                 assert!(*ord && !*roman && *from == 3);
                 assert!(scope.is_none());
@@ -608,7 +643,7 @@ mod tests {
             _ => panic!(),
         }
         // Bare token that is a filter name is still TEXT (positional).
-        let p = parse(&toks("insert update")).unwrap();
+        let p = parse(&toks("insert update @0")).unwrap();
         match &p.steps[0] {
             Step::Insert { text, .. } => assert_eq!(text, "update"),
             _ => panic!(),
@@ -621,8 +656,56 @@ mod tests {
     }
 
     #[test]
+    fn insert_requires_position() {
+        // No default position: TEXT alone, or TEXT followed straight into a
+        // modifier, is an error that points at the usage.
+        assert!(parse(&toks("insert pic#")).is_err());
+        assert!(parse(&toks("insert x pad:2")).is_err());
+        assert!(parse(&toks("insert x ord")).is_err());
+    }
+
+    #[test]
+    fn insert_anchor_positions() {
+        let p = parse(&toks("insert x after /P/i")).unwrap();
+        match &p.steps[0] {
+            Step::Insert { at, .. } => assert_eq!(
+                *at,
+                InsertAt::After(Re {
+                    pat: "P".into(),
+                    inline_ci: true
+                })
+            ),
+            _ => panic!(),
+        }
+        let p = parse(&toks("insert -copy before /\\.jpg/ pad:2")).unwrap();
+        match &p.steps[0] {
+            Step::Insert { at, pad, .. } => {
+                assert_eq!(
+                    *at,
+                    InsertAt::Before(Re {
+                        pat: "\\.jpg".into(),
+                        inline_ci: false
+                    })
+                );
+                assert_eq!(*pad, Some(2));
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn insert_anchor_needs_pattern() {
+        // A written after/before keyword demands its /PATTERN/; a bare token
+        // or end of input is a mistake, not the start of the next filter.
+        assert!(parse(&toks("insert x after")).is_err());
+        assert!(parse(&toks("insert x after bare")).is_err());
+        assert!(parse(&toks("insert x before")).is_err());
+        assert!(parse(&toks("insert x before cut")).is_err());
+    }
+
+    #[test]
     fn for_scopes() {
-        let p = parse(&toks("for *.jpg insert pic# pad:2 delete /-copy/")).unwrap();
+        let p = parse(&toks("for *.jpg insert pic# @0 pad:2 delete /-copy/")).unwrap();
         assert_eq!(p.steps.len(), 2);
         match &p.steps[0] {
             Step::Insert { scope, text, .. } => {

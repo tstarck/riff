@@ -73,6 +73,21 @@ fn case_low_ext_scoped_end_to_end() {
 }
 
 #[test]
+fn insert_before_match_end_to_end() {
+    let d = fresh("insmatch");
+    touch(&d.join("photo.jpg"));
+    touch(&d.join("notes.txt")); // no match: silently untouched
+    riff()
+        .args(["exec", "insert", "-copy", "before", "/\\.jpg/"])
+        .current_dir(&d)
+        .assert()
+        .success();
+    assert!(d.join("photo-copy.jpg").is_file());
+    assert!(!d.join("photo.jpg").exists());
+    assert!(d.join("notes.txt").is_file(), "unmatched files stay untouched");
+}
+
+#[test]
 fn whitespace_src_survives_plan_roundtrip() {
     let d = fresh("wsrc");
     // Sources are permissive (item 9): leading/trailing whitespace in a source

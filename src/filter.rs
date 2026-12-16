@@ -1,5 +1,5 @@
 use crate::counter::{CounterError, Fmt};
-use crate::dsl::{CaseHow, CaseWhat, CutSpec, Program, Re, Scope, Step};
+use crate::dsl::{CaseHow, CaseWhat, CutSpec, InsertAt, Program, Re, Scope, Step};
 use crate::name::{self, NameError};
 use crate::relpath;
 use unicode_normalization::UnicodeNormalization;
@@ -128,7 +128,7 @@ struct Compiled {
 enum Op {
     Insert {
         text: String,
-        pos: Option<i64>,
+        at: InsertTarget,
         fmt: Fmt,
         /// 0-based index into the entries this insert has applied to.
         idx: usize,
@@ -150,6 +150,13 @@ enum Op {
         sep: Option<regex::Regex>,
     },
     Squash,
+}
+
+/// Where `insert` places its text, with the anchor pattern compiled.
+enum InsertTarget {
+    Static(i64),
+    /// The first match of `re`: `before` picks its start, `after` its end.
+    Match { re: regex::Regex, before: bool },
 }
 
 fn compile_re(re: &Re, ignore_case: bool, what: &'static str) -> Result<regex::Regex, FilterError> {
@@ -270,17 +277,17 @@ fn counter_text(text: &str, value: &str) -> String {
     out
 }
 
-/// Insert `text` at char offset `pos` (negative counts from the end;
-/// out-of-range clamps). `None` appends.
-fn insert_at_char(name: &mut String, pos: Option<i64>, text: &str) {
-    let n = name.chars().count() as i64;
-    let at = match pos {
-        None => n,
-        Some(p) => {
-            let p = if p < 0 { n + p } else { p };
-            p.clamp(0, n)
-        }
-    } as usize;
+/// Insert `text` at char index `at` (resolved and in range by the caller).
+fn insert_at_char(name: &mut String, at: i64, text: &str) {
+    // Executable form of the contract above: a negative or past-the-end `at`
+    // would silently corrupt the name (the `as usize` cast wraps), so panic
+    // loudly in debug/test runs instead.
+    debug_assert!(
+        (0..=(name.chars().count() as i64)).contains(&at),
+        "insert position {} out of range for the name",
+        at
+    );
+    let at = at as usize;
     let mut chars = name.chars();
     let head: String = chars.by_ref().take(at).collect();
     let tail: String = chars.collect();
@@ -427,26 +434,39 @@ pub fn apply(
         let (op, scope) = match st {
             Step::Insert {
                 text,
-                pos,
+                at,
                 pad,
                 ord,
                 roman,
                 from,
                 scope,
-            } => (
-                Op::Insert {
-                    text: text.clone(),
-                    pos: *pos,
-                    fmt: Fmt {
-                        pad: *pad,
-                        ord: *ord,
-                        roman: *roman,
-                        from: *from,
+            } => {
+                let at = match at {
+                    InsertAt::Static(p) => InsertTarget::Static(*p),
+                    InsertAt::After(re) => InsertTarget::Match {
+                        re: compile_re(re, ignore_case, "insert pattern")?,
+                        before: false,
                     },
-                    idx: 0,
-                },
-                scope.as_ref(),
-            ),
+                    InsertAt::Before(re) => InsertTarget::Match {
+                        re: compile_re(re, ignore_case, "insert pattern")?,
+                        before: true,
+                    },
+                };
+                (
+                    Op::Insert {
+                        text: text.clone(),
+                        at,
+                        fmt: Fmt {
+                            pad: *pad,
+                            ord: *ord,
+                            roman: *roman,
+                            from: *from,
+                        },
+                        idx: 0,
+                    },
+                    scope.as_ref(),
+                )
+            }
             Step::Cut { spec, scope } => (Op::Cut { spec: *spec }, scope.as_ref()),
             Step::Update { re, repl, scope } => {
                 let re = compile_re(re, ignore_case, "update pattern")?;
@@ -539,18 +559,33 @@ pub fn apply(
             match &mut step.op {
                 Op::Insert {
                     text,
-                    pos,
+                    at,
                     fmt,
                     idx,
                 } => {
-                    let value = fmt.format(*idx).map_err(|source| FilterError::Counter {
-                        rel: src.to_string(),
-                        source,
-                    })?;
-                    *idx += 1;
-                    let replacement = counter_text(text, &value);
-                    insert_at_char(&mut name, *pos, &replacement);
-                    changed = !replacement.is_empty();
+                    // `None` = nothing to insert at: the anchor didn't match,
+                    // or the file simply doesn't have the position. Skip the
+                    // step — name unchanged, counter unspent.
+                    let pos = match at {
+                        InsertTarget::Static(p) => {
+                            let n = name.chars().count() as i64;
+                            let resolved = resolve_pos(*p, n);
+                            (0..=n).contains(&resolved).then_some(resolved)
+                        }
+                        InsertTarget::Match { re, before } => re
+                            .find(&name)
+                            .map(|m| (if *before { m.start() } else { m.end() }) as i64),
+                    };
+                    if let Some(pos) = pos {
+                        let value = fmt.format(*idx).map_err(|source| FilterError::Counter {
+                            rel: src.to_string(),
+                            source,
+                        })?;
+                        *idx += 1;
+                        let replacement = counter_text(text, &value);
+                        insert_at_char(&mut name, pos, &replacement);
+                        changed = !replacement.is_empty();
+                    }
                 }
                 Op::Cut { spec } => {
                     let n = name.chars().count() as i64;
@@ -675,8 +710,10 @@ mod tests {
     // ---- insert ----
 
     #[test]
-    fn insert_appends_by_default() {
-        let f = run(&["insert", "-x"], &["a.txt"]).unwrap();
+    fn insert_after_dollar_appends() {
+        // There is no default position; appending is `after /$/` — a zero-width
+        // match at the end of the name, so the text lands past the last char.
+        let f = run(&["insert", "-x", "after", "/$/"], &["a.txt"]).unwrap();
         assert_eq!(dsts(&f), vec!["a.txt-x"]);
     }
 
@@ -693,15 +730,33 @@ mod tests {
     }
 
     #[test]
-    fn insert_past_end_appends() {
+    fn insert_past_end_skips() {
+        // No char 50 exists: the file simply doesn't have the position, so it
+        // is skipped — not clamped into an accidental append.
         let f = run(&["insert", "X", "@50"], &["ab"]).unwrap();
+        assert_eq!(dsts(&f), vec!["ab"]);
+    }
+
+    #[test]
+    fn insert_beyond_front_skips() {
+        let f = run(&["insert", "X", "@-50"], &["ab"]).unwrap();
+        assert_eq!(dsts(&f), vec!["ab"]);
+    }
+
+    #[test]
+    fn insert_at_exact_end_appends() {
+        // Position `n` (one past the last char index) is the boundary the
+        // range allows: it appends.
+        let f = run(&["insert", "X", "@2"], &["ab"]).unwrap();
         assert_eq!(dsts(&f), vec!["abX"]);
     }
 
     #[test]
-    fn insert_beyond_front_clamps_to_start() {
-        let f = run(&["insert", "X", "@-50"], &["ab"]).unwrap();
-        assert_eq!(dsts(&f), vec!["Xab"]);
+    fn insert_skipped_position_spares_counter() {
+        // "ab" lacks position 5 and spends no number; "abcdef" has it and
+        // gets 1.
+        let f = run(&["insert", "#", "@5"], &["ab", "abcdef"]).unwrap();
+        assert_eq!(dsts(&f), vec!["ab", "abcde1f"]);
     }
 
     #[test]
@@ -739,6 +794,39 @@ mod tests {
         // Two inserts each keep their own counter.
         let f = run(&["insert", "#", "@0", "insert", "#", "@0"], &["a", "b"]).unwrap();
         assert_eq!(dsts(&f), vec!["11a", "22b"]);
+    }
+
+    #[test]
+    fn insert_after_and_before_match() {
+        let f = run(
+            &["insert", ".bak", "after", "/photo/"],
+            &["photo.jpg", "note.txt"],
+        )
+        .unwrap();
+        assert_eq!(dsts(&f), vec!["photo.bak.jpg", "note.txt"]);
+        let f = run(&["insert", "-copy", "before", "/\\.jpg/"], &["photo.jpg"]).unwrap();
+        assert_eq!(dsts(&f), vec!["photo-copy.jpg"]);
+    }
+
+    #[test]
+    fn insert_anchor_first_match_only() {
+        // "banana": the first `a` sits at index 1; insert once, after it.
+        let f = run(&["insert", "X", "after", "/a/"], &["banana"]).unwrap();
+        assert_eq!(dsts(&f), vec!["baXnana"]);
+    }
+
+    #[test]
+    fn insert_anchor_inline_i_flag() {
+        let f = run(&["insert", "x", "after", "/a/i"], &["A"]).unwrap();
+        assert_eq!(dsts(&f), vec!["Ax"]);
+    }
+
+    #[test]
+    fn insert_anchor_no_match_skips_and_spares_counter() {
+        // An unmatched file is unchanged and spends no number: the next
+        // matching file still gets 1.
+        let f = run(&["insert", "#", "after", "/x/"], &["ax", "b", "cx"]).unwrap();
+        assert_eq!(dsts(&f), vec!["ax1", "b", "cx2"]);
     }
 
     // ---- cut ----
