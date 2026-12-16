@@ -51,8 +51,7 @@ pub enum Step {
         scope: Option<Scope>,
     },
     Cut {
-        start: i64,
-        len: i64,
+        spec: CutSpec,
         scope: Option<Scope>,
     },
     Update {
@@ -74,6 +73,18 @@ pub enum Step {
     Squash {
         scope: Option<Scope>,
     },
+}
+
+/// The continuous string of characters a `cut` removes — one of the two token forms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CutSpec {
+    /// `[-]A+/-B`: anchor at `A`; remove `B` `count` characters. Either can be
+    /// a negative value in which case `A` begins from the end and `B` counts
+    /// leftwards.
+    Span { anchor: i64, count: i64 },
+    /// `A..B`: a half-open region `[A, B)`, each number an absolute index,
+    /// negative values supported. Empty if `A` ≥ `B`.
+    Range { from: i64, to: i64 },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -110,7 +121,7 @@ pub const FILTER_NAMES: &[&str] = &[
 fn usage(name: &str) -> &'static str {
     match name {
         "insert" => "insert TEXT [@POS] [pad:N] [ord] [roman] [from:N]",
-        "cut" => "cut START LEN",
+        "cut" => "cut A+B | cut A..B",
         "update" => "update /PATTERN/ REPL",
         "delete" => "delete /PATTERN/",
         "case" => "case <up|upper|low|lower|title> [all|stem|ext] [sep:<chars>]",
@@ -213,6 +224,49 @@ fn parse_int(tok: &str, what: &str, allow_neg: bool) -> Result<i64, DslError> {
     }
     tok.parse::<i64>()
         .map_err(|_| DslError::new(format!("{what} is out of range: {tok:?}")))
+}
+
+/// Parse a single `cut` token: the span form `A+B`/`A-B` (anchor plus a
+/// signed count) or the range form `A..B`. Integers are signed; no spaces.
+fn parse_cut_spec(tok: &str) -> Result<CutSpec, DslError> {
+    if let Some((anchor, count)) = parse_span_token(tok) {
+        return Ok(CutSpec::Span { anchor, count });
+    }
+    if let Some((from, to)) = parse_range_token(tok) {
+        return Ok(CutSpec::Range { from, to });
+    }
+    Err(DslError::new(format!(
+        "cut: cannot read {tok:?} (want a span like 2+3 or -4-6, or a range like 0..2)"
+    )))
+}
+
+/// Span form `[sign]?digits[sign]digits`: the first number is the anchor (sign
+/// optional) and the second the count (sign required).
+fn parse_span_token(tok: &str) -> Option<(i64, i64)> {
+    let b = tok.as_bytes();
+    let mut i = 0;
+    if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
+        i += 1;
+    }
+    let digits_at = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == digits_at {
+        return None; // the anchor needs at least one digit
+    }
+    let (anchor, count) = tok.split_at(i);
+    Some((parse_i64(anchor)?, parse_i64(count)?))
+}
+
+/// Range form `A..B`: split on the first `..`, each side a signed integer.
+fn parse_range_token(tok: &str) -> Option<(i64, i64)> {
+    let (a, b) = tok.split_once("..")?;
+    Some((parse_i64(a)?, parse_i64(b)?))
+}
+
+fn parse_i64(s: &str) -> Option<i64> {
+    s.parse().ok()
 }
 
 fn parse_pos(tok: &str) -> Result<i64, DslError> {
@@ -328,21 +382,15 @@ pub fn parse(tokens: &[String]) -> Result<Program, DslError> {
                 });
             }
             "cut" => {
-                let have = tokens.len() - i;
-                if have < 2 {
+                if i >= tokens.len() {
                     return Err(DslError::new(format!(
-                        "cut needs START and LEN ({}) but got {have} argument{}",
-                        usage("cut"),
-                        if have == 1 { "" } else { "s" }
+                        "cut needs an argument ({})",
+                        usage("cut")
                     )));
                 }
-                let start = parse_int(&tokens[i], "cut START", true)?;
-                let len = parse_int(&tokens[i + 1], "cut LEN", false)?;
-                if len < 0 {
-                    return Err(DslError::new("cut: LEN must be ≥ 0"));
-                }
-                i += 2;
-                steps.push(Step::Cut { start, len, scope });
+                let spec = parse_cut_spec(&tokens[i])?;
+                i += 1;
+                steps.push(Step::Cut { spec, scope });
             }
             "update" => {
                 if i + 1 >= tokens.len() {
@@ -608,17 +656,49 @@ mod tests {
 
     #[test]
     fn other_filters() {
-        let p = parse(&toks("cut 3 2")).unwrap();
+        // cut: span form A±B and range form A..B, one token each.
         assert_eq!(
-            p.steps,
+            parse(&toks("cut 3+2")).unwrap().steps,
             vec![Step::Cut {
-                start: 3,
-                len: 2,
+                spec: CutSpec::Span {
+                    anchor: 3,
+                    count: 2
+                },
                 scope: None
             }]
         );
+        assert_eq!(
+            parse(&toks("cut -4-6")).unwrap().steps[0],
+            Step::Cut {
+                spec: CutSpec::Span {
+                    anchor: -4,
+                    count: -6
+                },
+                scope: None
+            }
+        );
+        assert_eq!(
+            parse(&toks("cut 0..2")).unwrap().steps[0],
+            Step::Cut {
+                spec: CutSpec::Range { from: 0, to: 2 },
+                scope: None
+            }
+        );
+        assert_eq!(
+            parse(&toks("cut -3..-1")).unwrap().steps[0],
+            Step::Cut {
+                spec: CutSpec::Range { from: -3, to: -1 },
+                scope: None
+            }
+        );
+        // Old two-token form and malformed specs are rejected.
+        assert!(parse(&toks("cut 3 2")).is_err());
+        assert!(parse(&toks("cut")).is_err());
         assert!(parse(&toks("cut 3")).is_err());
         assert!(parse(&toks("cut a 2")).is_err());
+        assert!(parse(&toks("cut 2+")).is_err());
+        assert!(parse(&toks("cut -46")).is_err());
+        assert!(parse(&toks("cut 0..")).is_err());
 
         let p = parse(&toks("delete /mlem/i")).unwrap();
         assert_eq!(

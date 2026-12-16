@@ -1,5 +1,5 @@
 use crate::counter::{CounterError, Fmt};
-use crate::dsl::{CaseHow, CaseWhat, Program, Re, Scope, Step};
+use crate::dsl::{CaseHow, CaseWhat, CutSpec, Program, Re, Scope, Step};
 use crate::name::{self, NameError};
 use crate::relpath;
 use unicode_normalization::UnicodeNormalization;
@@ -134,8 +134,7 @@ enum Op {
         idx: usize,
     },
     Cut {
-        start: i64,
-        len: usize,
+        spec: CutSpec,
     },
     Update {
         re: regex::Regex,
@@ -291,6 +290,11 @@ fn insert_at_char(name: &mut String, pos: Option<i64>, text: &str) {
     name.push_str(&tail);
 }
 
+/// Resolve a possibly-negative position to a 0-based index; `n` is the char count.
+fn resolve_pos(p: i64, n: i64) -> i64 {
+    if p < 0 { n + p } else { p }
+}
+
 /// Remove chars `s..e` (clamped by the caller).
 fn remove_char_range(name: &mut String, s: usize, e: usize) {
     let mut chars = name.chars();
@@ -443,13 +447,7 @@ pub fn apply(
                 },
                 scope.as_ref(),
             ),
-            Step::Cut { start, len, scope } => (
-                Op::Cut {
-                    start: *start,
-                    len: *len as usize,
-                },
-                scope.as_ref(),
-            ),
+            Step::Cut { spec, scope } => (Op::Cut { spec: *spec }, scope.as_ref()),
             Step::Update { re, repl, scope } => {
                 let re = compile_re(re, ignore_case, "update pattern")?;
                 validate_repl(&re, repl, "update")?;
@@ -554,12 +552,25 @@ pub fn apply(
                     insert_at_char(&mut name, *pos, &replacement);
                     changed = !replacement.is_empty();
                 }
-                Op::Cut { start, len } => {
+                Op::Cut { spec } => {
                     let n = name.chars().count() as i64;
-                    let s = if *start < 0 { n + *start } else { *start }.clamp(0, n);
-                    let e = (s + *len as i64).min(n);
-                    if s < e {
-                        remove_char_range(&mut name, s as usize, e as usize);
+                    let (lo, hi) = match *spec {
+                        CutSpec::Span { anchor, count } => {
+                            // Resolve and clamp the anchor first; the region is
+                            // the half-open span between it and anchor+count.
+                            let a = resolve_pos(anchor, n).clamp(0, n);
+                            if count >= 0 {
+                                (a, a + count)
+                            } else {
+                                (a + count, a)
+                            }
+                        }
+                        CutSpec::Range { from, to } => (resolve_pos(from, n), resolve_pos(to, n)),
+                    };
+                    let lo = lo.clamp(0, n);
+                    let hi = hi.clamp(0, n);
+                    if lo < hi {
+                        remove_char_range(&mut name, lo as usize, hi as usize);
                         changed = true;
                     }
                 }
@@ -733,25 +744,52 @@ mod tests {
     // ---- cut ----
 
     #[test]
-    fn cut_basic() {
-        let f = run(&["cut", "1", "2"], &["abcdef"]).unwrap();
+    fn cut_span() {
+        // `1+2`: anchor 1, remove 2 rightward → drop "bc".
+        let f = run(&["cut", "1+2"], &["abcdef"]).unwrap();
         assert_eq!(dsts(&f), vec!["adef"]);
+        // `3-2`: anchor 3, remove 2 leftward → same region [1,3) → "adef".
+        let f = run(&["cut", "3-2"], &["abcdef"]).unwrap();
+        assert_eq!(dsts(&f), vec!["adef"]);
+        // `-2+1`: anchor 2-from-end (offset 4 = 'e'), remove 1 → "abcdf".
+        let f = run(&["cut", "-2+1"], &["abcdef"]).unwrap();
+        assert_eq!(dsts(&f), vec!["abcdf"]);
+    }
+
+    #[test]
+    fn cut_span_tag_removal() {
+        // Motivating case: anchor 4-from-the-end (the '.' of ".mp3"), cut 6
+        // leftward removes "efghij" — works for any title length.
+        let f = run(&["cut", "-4-6"], &["abcdefghij.mp3"]).unwrap();
+        assert_eq!(dsts(&f), vec!["abcd.mp3"]);
+    }
+
+    #[test]
+    fn cut_range() {
+        // `1..3`: half-open [1,3) → drop "bc".
+        let f = run(&["cut", "1..3"], &["abcdef"]).unwrap();
+        assert_eq!(dsts(&f), vec!["adef"]);
+        // Negative endpoints resolve from the end: [-3,-1) = [3,5) → drop "de".
+        let f = run(&["cut", "-3..-1"], &["abcdef"]).unwrap();
+        assert_eq!(dsts(&f), vec!["abcf"]);
     }
 
     #[test]
     fn cut_clamps_to_name() {
-        // start past the end: nothing to cut → silent no-op
-        let f = run(&["cut", "99", "5"], &["abc"]).unwrap();
+        // anchor past the end → silent no-op
+        let f = run(&["cut", "99+5"], &["abc"]).unwrap();
         assert_eq!(dsts(&f), vec!["abc"]);
-        // len runs past the end
-        let f = run(&["cut", "1", "99"], &["abcdef"]).unwrap();
+        // count runs past the end
+        let f = run(&["cut", "1+99"], &["abcdef"]).unwrap();
         assert_eq!(dsts(&f), vec!["a"]);
-        // negative start counts from the end (start=-2 → offset 4 → 'e')
-        let f = run(&["cut", "-2", "1"], &["abcdef"]).unwrap();
-        assert_eq!(dsts(&f), vec!["abcdf"]);
-        // negative start beyond the front clamps to 0
-        let f = run(&["cut", "-99", "1"], &["abcdef"]).unwrap();
+        // anchor beyond the front clamps to 0
+        let f = run(&["cut", "-99+1"], &["abcdef"]).unwrap();
         assert_eq!(dsts(&f), vec!["bcdef"]);
+        // empty and inverted ranges are no-ops
+        let f = run(&["cut", "2..2"], &["abcdef"]).unwrap();
+        assert_eq!(dsts(&f), vec!["abcdef"]);
+        let f = run(&["cut", "4..2"], &["abcdef"]).unwrap();
+        assert_eq!(dsts(&f), vec!["abcdef"]);
     }
 
     // ---- update / delete ----

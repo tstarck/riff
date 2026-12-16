@@ -26,7 +26,7 @@ Filters are positional arguments, applied left to right to each file name. A fil
 | ------ | ----- | ------ |
 | `insert` | `TEXT [@POS] [pad:N] [ord] [roman] [from:N]` | Insert `TEXT` at `@POS` (default: end; negative counts from the end). `#` runs in `TEXT` are replaced by a counter that increments per renamed entry — `for *.jpg insert pic##` yields `pic1.jpg`, `pic2.jpg`, …; `pad:N` zero-pads, `ord` appends `st`/`nd`/`rd`/`th`, `roman` switches to roman numerals, `from:N` sets the start value. |
 | `delete` | `/PATTERN/` | Remove every match. |
-| `cut` | `START LEN` | Keep only the substring from `START` with length `LEN` (1-based). |
+| `cut` | `A±B \| A..B` | Remove part of the name. Span `A±B`: anchor at 0-based `A` (negative counts from the end), remove `B` characters — a negative `B` removes leftward from the anchor. Range `A..B`: the half-open 0-based region `[A, B)`, endpoints may be negative (counted from the end). Clamped to the name; an empty region removes nothing. |
 | `update` | `/PATTERN/ REPL` | Regex substitution. `$1`/`$name` group references are validated at parse time; an invalid reference is an error. |
 | `case` | `<up\|upper\|low\|lower\|title> [all\|stem\|ext] [sep:<chars>]` | Change capitalization of the filename `stem`, the `ext` (extension), or all of it (default). Case can be `upper`, `lower`, or `title`. Title case is applied to the first char and the char after every separator (whitespace, `_ , : ; ( ) [ ] -`). Use `sep:<chars>` to replace separator set. |
 | `squash` | - | Transliterate Latin diacritics to ASCII (`café` → `cafe`); other scripts pass through unchanged. |
