@@ -2,7 +2,7 @@
 //!
 //! Grammar: `NAME args…` applied left to right; `/…/` regex args (`\/` escapes,
 //! optional inline `i` flag); `@N` char positions (negative counts from the
-//! end); bare tokens are literals; `pad:N`/`ord`/`roman`/ `from:N` modifiers.
+//! end); bare tokens are literals; `pad:N`/`ord`/ `from:N` modifiers.
 //! `for <PATTERN> <FILTER>` binds a scope (regex when the pattern is
 //! slash-delimited, glob otherwise) to the single following filter.
 //!
@@ -46,7 +46,6 @@ pub enum Step {
         at: InsertAt,
         pad: Option<usize>,
         ord: bool,
-        roman: bool,
         from: i64,
         scope: Option<Scope>,
     },
@@ -132,7 +131,7 @@ pub const FILTER_NAMES: &[&str] = &[
 fn usage(name: &str) -> &'static str {
     match name {
         "insert" => {
-            "insert TEXT (@POS | after|before /PATTERN/) [pad:N] [ord] [roman] [from:N]"
+            "insert TEXT (@POS | after|before /PATTERN/) [pad:N] [ord] [from:N]"
         }
         "cut" => "cut A+B | cut A..B",
         "update" => "update /PATTERN/ REPL",
@@ -298,7 +297,6 @@ fn parse_scope(tok: &str) -> Result<Scope, DslError> {
 /// Modifier-shaped token check (used to decide where `insert` args end).
 fn is_mod(tok: &str) -> bool {
     tok == "ord"
-        || tok == "roman"
         || (tok.starts_with("pad:")
             && tok[4..].bytes().all(|b| b.is_ascii_digit())
             && !tok[4..].is_empty())
@@ -378,7 +376,6 @@ pub fn parse(tokens: &[String]) -> Result<Program, DslError> {
                 };
                 let mut pad = None;
                 let mut ord = false;
-                let mut roman = false;
                 let mut from = 1i64;
                 while i < tokens.len() && is_mod(&tokens[i]) {
                     let t = tokens[i].clone();
@@ -396,11 +393,6 @@ pub fn parse(tokens: &[String]) -> Result<Program, DslError> {
                             return Err(DslError::new("insert: ord given twice"));
                         }
                         ord = true;
-                    } else if t == "roman" {
-                        if roman {
-                            return Err(DslError::new("insert: roman given twice"));
-                        }
-                        roman = true;
                     } else if let Some(f) = t.strip_prefix("from:") {
                         from = parse_int(f, "from:N", true)?;
                     }
@@ -411,7 +403,6 @@ pub fn parse(tokens: &[String]) -> Result<Program, DslError> {
                     at,
                     pad,
                     ord,
-                    roman,
                     from,
                     scope,
                 });
@@ -618,7 +609,6 @@ mod tests {
                 at: InsertAt::Static(0),
                 pad: None,
                 ord: false,
-                roman: false,
                 from: 1,
                 scope: None,
             }]
@@ -630,14 +620,13 @@ mod tests {
                 at,
                 pad,
                 ord,
-                roman,
                 from,
                 scope,
             } => {
                 assert_eq!(text, "pic#");
                 assert_eq!(*at, InsertAt::Static(-1));
                 assert_eq!(*pad, Some(2));
-                assert!(*ord && !*roman && *from == 3);
+                assert!(*ord && *from == 3);
                 assert!(scope.is_none());
             }
             _ => panic!(),

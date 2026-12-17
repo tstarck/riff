@@ -1,4 +1,4 @@
-use crate::counter::{CounterError, Fmt};
+use crate::counter::Fmt;
 use crate::dsl::{CaseHow, CaseWhat, CutSpec, InsertAt, Program, Re, Scope, Step};
 use crate::name::{self, NameError};
 use crate::relpath;
@@ -25,8 +25,6 @@ pub enum FilterError {
         repl: String,
         detail: String,
     },
-    /// A counter value could not be formatted (roman out of range).
-    Counter { rel: String, source: CounterError },
     /// A final dst name failed the hygiene pass.
     Name { rel: String, source: NameError },
     /// A filter produced a name containing `/`.
@@ -51,7 +49,6 @@ impl std::fmt::Display for FilterError {
             } => {
                 write!(f, "{filter} replacement {repl:?}: {detail}")
             }
-            FilterError::Counter { rel, source } => write!(f, "{rel}: {source}"),
             FilterError::Name { rel, source } => write!(f, "{rel}: {source}"),
             FilterError::PathSeparator { rel, dst } => write!(
                 f,
@@ -277,24 +274,22 @@ fn counter_text(text: &str, value: &str) -> String {
     out
 }
 
-/// Insert `text` at char index `at` (resolved and in range by the caller).
-fn insert_at_char(name: &mut String, at: i64, text: &str) {
-    // Executable form of the contract above: a negative or past-the-end `at`
-    // would silently corrupt the name (the `as usize` cast wraps), so panic
-    // loudly in debug/test runs instead.
-    debug_assert!(
-        (0..=(name.chars().count() as i64)).contains(&at),
-        "insert position {} out of range for the name",
-        at
-    );
-    let at = at as usize;
+/// Insert `text` before the char at index `pos`. Returns `false` if filename is
+/// too short for position.
+fn insert_at_char(name: &mut String, pos: i64, text: &str) -> bool {
+    let n = name.chars().count() as i64;
+    let at = resolve_pos(pos, n);
+    if !(0..=n).contains(&at) {
+        return false;
+    }
     let mut chars = name.chars();
-    let head: String = chars.by_ref().take(at).collect();
+    let head: String = chars.by_ref().take(at as usize).collect();
     let tail: String = chars.collect();
     name.clear();
     name.push_str(&head);
     name.push_str(text);
     name.push_str(&tail);
+    true
 }
 
 /// Resolve a possibly-negative position to a 0-based index; `n` is the char count.
@@ -437,7 +432,6 @@ pub fn apply(
                 at,
                 pad,
                 ord,
-                roman,
                 from,
                 scope,
             } => {
@@ -459,7 +453,6 @@ pub fn apply(
                         fmt: Fmt {
                             pad: *pad,
                             ord: *ord,
-                            roman: *roman,
                             from: *from,
                         },
                         idx: 0,
@@ -563,28 +556,21 @@ pub fn apply(
                     fmt,
                     idx,
                 } => {
-                    // `None` = nothing to insert at: the anchor didn't match,
-                    // or the file simply doesn't have the position. Skip the
-                    // step — name unchanged, counter unspent.
+                    // A match anchor that found nothing yields `None` — skip
+                    // before the counter is touched. A position the name does
+                    // not have is rejected: name unchanged, counter unspent.
                     let pos = match at {
-                        InsertTarget::Static(p) => {
-                            let n = name.chars().count() as i64;
-                            let resolved = resolve_pos(*p, n);
-                            (0..=n).contains(&resolved).then_some(resolved)
-                        }
+                        InsertTarget::Static(p) => Some(*p),
                         InsertTarget::Match { re, before } => re
                             .find(&name)
                             .map(|m| (if *before { m.start() } else { m.end() }) as i64),
                     };
                     if let Some(pos) = pos {
-                        let value = fmt.format(*idx).map_err(|source| FilterError::Counter {
-                            rel: src.to_string(),
-                            source,
-                        })?;
-                        *idx += 1;
-                        let replacement = counter_text(text, &value);
-                        insert_at_char(&mut name, pos, &replacement);
-                        changed = !replacement.is_empty();
+                        let replacement = counter_text(text, &fmt.format(*idx));
+                        if insert_at_char(&mut name, pos, &replacement) {
+                            *idx += 1;
+                            changed = !replacement.is_empty();
+                        }
                     }
                 }
                 Op::Cut { spec } => {
@@ -779,14 +765,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dsts(&f), vec!["1sta", "2ndb", "3rdc", "4thd", "5the"]);
-        let f = run(&["insert", "#", "@0", "roman"], &["a", "b", "c"]).unwrap();
-        assert_eq!(dsts(&f), vec!["ia", "iib", "iiic"]);
-    }
-
-    #[test]
-    fn insert_roman_out_of_range_is_an_error() {
-        let f = run(&["insert", "#", "@0", "roman", "from:5000"], &["a"]);
-        assert!(matches!(f, Err(FilterError::Counter { .. })));
     }
 
     #[test]

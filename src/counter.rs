@@ -1,24 +1,7 @@
-//! Counter formatting: plain/zero-padded decimal, ordinals, Roman numerals
+//! Counter formatting: plain/zero-padded decimal or ordinals
 //!
-//! The counter index itself (scope-local 1..n, see dsl.rs/main.rs) is
-//! decided by the caller; this module only formats a value.
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CounterError {
-    /// Roman numerals only cover 1..=4999 (legacy quirk of emitting a
-    /// literal `1` is fixed: it is now a plan-time error).
-    RomanOutOfRange { value: i64 },
-}
-
-impl std::fmt::Display for CounterError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            CounterError::RomanOutOfRange { value } => {
-                write!(f, "counter value {value} out of roman range (1–4999)")
-            }
-        }
-    }
-}
+//! The counter index itself (scope-local 1..n) is decided by the caller; this
+//! module only formats a value.
 
 #[derive(Debug, Clone, Copy)]
 pub struct Fmt {
@@ -26,8 +9,6 @@ pub struct Fmt {
     pub pad: Option<usize>,
     /// Append ordinal suffix (1st, 2nd, 3rd, 11th, …).
     pub ord: bool,
-    /// Roman numerals (lowercase), 1–4999 only.
-    pub roman: bool,
     /// First counter value (default 1).
     pub from: i64,
 }
@@ -40,7 +21,6 @@ impl Default for Fmt {
         Self {
             pad: None,
             ord: false,
-            roman: false,
             from: 1,
         }
     }
@@ -52,11 +32,8 @@ impl Fmt {
         self.from + idx0 as i64
     }
 
-    pub fn format(self, idx0: usize) -> Result<String, CounterError> {
+    pub fn format(self, idx0: usize) -> String {
         let v = self.value(idx0);
-        if self.roman {
-            return roman(v).ok_or(CounterError::RomanOutOfRange { value: v });
-        }
         let mut s = v.to_string();
         if let Some(n) = self.pad
             && v >= 0
@@ -67,7 +44,7 @@ impl Fmt {
         if self.ord {
             s.push_str(ordinal_suffix(v));
         }
-        Ok(s)
+        s
     }
 }
 
@@ -89,36 +66,6 @@ fn ordinal_suffix(v: i64) -> &'static str {
     }
 }
 
-fn roman(v: i64) -> Option<String> {
-    if !(1..=4999).contains(&v) {
-        return None;
-    }
-    const TABLE: &[(i64, &str)] = &[
-        (1000, "m"),
-        (900, "cm"),
-        (500, "d"),
-        (400, "cd"),
-        (100, "c"),
-        (90, "xc"),
-        (50, "l"),
-        (40, "xl"),
-        (10, "x"),
-        (9, "ix"),
-        (5, "v"),
-        (4, "iv"),
-        (1, "i"),
-    ];
-    let mut n = v;
-    let mut out = String::new();
-    for &(val, sym) in TABLE {
-        while n >= val {
-            out.push_str(sym);
-            n -= val;
-        }
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,11 +76,11 @@ mod tests {
 
     #[test]
     fn plain_and_from() {
-        assert_eq!(f().format(0).unwrap(), "1");
-        assert_eq!(f().format(4).unwrap(), "5");
+        assert_eq!(f().format(0), "1");
+        assert_eq!(f().format(4), "5");
         let from5 = Fmt { from: 5, ..f() };
-        assert_eq!(from5.format(0).unwrap(), "5");
-        assert_eq!(from5.format(2).unwrap(), "7");
+        assert_eq!(from5.format(0), "5");
+        assert_eq!(from5.format(2), "7");
     }
 
     #[test]
@@ -142,15 +89,15 @@ mod tests {
             pad: Some(3),
             ..f()
         };
-        assert_eq!(p.format(0).unwrap(), "001");
-        assert_eq!(p.format(99).unwrap(), "100");
-        assert_eq!(p.format(1233).unwrap(), "1234"); // value longer than pad: untouched
+        assert_eq!(p.format(0), "001");
+        assert_eq!(p.format(99), "100");
+        assert_eq!(p.format(1233), "1234"); // value longer than pad: untouched
         let neg = Fmt {
             pad: Some(3),
             from: -1,
             ..f()
         };
-        assert_eq!(neg.format(0).unwrap(), "-1"); // negative: no padding
+        assert_eq!(neg.format(0), "-1"); // negative: no padding
     }
 
     #[test]
@@ -170,7 +117,7 @@ mod tests {
             (112, "113th"),
         ];
         for (idx, want) in cases {
-            assert_eq!(o.format(idx).unwrap(), want, "idx {idx}");
+            assert_eq!(o.format(idx), want, "idx {idx}");
         }
     }
 
@@ -181,39 +128,7 @@ mod tests {
             pad: Some(2),
             ..f()
         };
-        assert_eq!(o.format(0).unwrap(), "01st");
-        assert_eq!(o.format(10).unwrap(), "11th");
-    }
-
-    #[test]
-    fn roman_table() {
-        let r = Fmt { roman: true, ..f() };
-        // (idx0, expected) — value = idx0 + 1.
-        let cases = [
-            (0, "i"),             // 1
-            (3, "iv"),            // 4
-            (8, "ix"),            // 9
-            (39, "xl"),           // 40
-            (89, "xc"),           // 90
-            (399, "cd"),          // 400
-            (498, "cdxcix"),      // 499
-            (899, "cm"),          // 900
-            (998, "cmxcix"),      // 999
-            (1992, "mcmxciii"),   // 1993
-            (4998, "mmmmcmxcix"), // 4999
-        ];
-        for (idx, want) in cases {
-            assert_eq!(r.format(idx).unwrap(), want, "idx {idx}");
-        }
-        assert!(matches!(
-            r.format(4999),
-            Err(CounterError::RomanOutOfRange { value: 5000 })
-        ));
-        let zero = Fmt {
-            roman: true,
-            from: 0,
-            ..f()
-        };
-        assert!(zero.format(0).is_err());
+        assert_eq!(o.format(0), "01st");
+        assert_eq!(o.format(10), "11th");
     }
 }
