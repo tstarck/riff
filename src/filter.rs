@@ -258,21 +258,7 @@ fn validate_repl(re: &regex::Regex, repl: &str, filter: &'static str) -> Result<
     Ok(())
 }
 
-/// Replace every `#` run in `text` with `value` (all runs get the same
-/// value — D2: the legacy "only the last run" trap is gone).
-fn counter_text(text: &str, value: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(idx) = rest.find('#') {
-        out.push_str(&rest[..idx]);
-        out.push_str(value);
-        rest = &rest[idx + 1..];
-        let consumed = rest.bytes().take_while(|&b| b == b'#').count();
-        rest = &rest[consumed..];
-    }
-    out.push_str(rest);
-    out
-}
+
 
 /// Insert `text` before the char at index `pos`. Returns `false` if filename is
 /// too short for position.
@@ -433,6 +419,7 @@ pub fn apply(
                 pad,
                 ord,
                 from,
+                step,
                 scope,
             } => {
                 let at = match at {
@@ -451,9 +438,10 @@ pub fn apply(
                         text: text.clone(),
                         at,
                         fmt: Fmt {
-                            pad: *pad,
+                            pad_char: pad.unwrap_or('0'),
                             ord: *ord,
                             from: *from,
+                            step: *step,
                         },
                         idx: 0,
                     },
@@ -566,7 +554,7 @@ pub fn apply(
                             .map(|m| (if *before { m.start() } else { m.end() }) as i64),
                     };
                     if let Some(pos) = pos {
-                        let replacement = counter_text(text, &fmt.format(*idx));
+                        let replacement = fmt.render(text, *idx);
                         if insert_at_char(&mut name, pos, &replacement) {
                             *idx += 1;
                             changed = !replacement.is_empty();
@@ -747,24 +735,38 @@ mod tests {
 
     #[test]
     fn insert_every_hash_run_gets_the_counter() {
-        // `##` is one run → one counter value (legacy "last run only" gone).
+        // `##` is one run → one counter value, zero-padded to the run width.
         let f = run(&["insert", "pic-##", "@0"], &["a", "b"]).unwrap();
-        assert_eq!(dsts(&f), vec!["pic-1a", "pic-2b"]);
-        // two separate runs → the same value in both
+        assert_eq!(dsts(&f), vec!["pic-01a", "pic-02b"]);
+        // two separate runs → the same value in both, each at its own width
         let f = run(&["insert", "#-#", "@0"], &["a"]).unwrap();
         assert_eq!(dsts(&f), vec!["1-1a"]);
     }
 
     #[test]
     fn insert_counter_modifiers() {
-        let f = run(&["insert", "#", "@0", "pad:3"], &["a", "b"]).unwrap();
+        // The run width replaces the old numeric `pad:N`.
+        let f = run(&["insert", "###", "@0"], &["a", "b"]).unwrap();
         assert_eq!(dsts(&f), vec!["001a", "002b"]);
+        // `pad:C` pads with a character instead of zero.
+        let f = run(&["insert", "###", "@0", "pad:_"], &["a", "b"]).unwrap();
+        assert_eq!(dsts(&f), vec!["__1a", "__2b"]);
+        // `step:M` increments by M.
+        let f = run(&["insert", "#", "@0", "step:2"], &["a", "b", "c"]).unwrap();
+        assert_eq!(dsts(&f), vec!["1a", "3b", "5c"]);
         let f = run(
             &["insert", "#", "@0", "ord", "from:1"],
             &["a", "b", "c", "d", "e"],
         )
         .unwrap();
         assert_eq!(dsts(&f), vec!["1sta", "2ndb", "3rdc", "4thd", "5the"]);
+    }
+
+    #[test]
+    fn insert_counter_wider_than_run_expands() {
+        // The run width is a minimum: 100 is not truncated to fit `##`.
+        let f = run(&["insert", "##", "@0", "from:99"], &["a", "b"]).unwrap();
+        assert_eq!(dsts(&f), vec!["99a", "100b"]);
     }
 
     #[test]

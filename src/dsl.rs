@@ -1,11 +1,5 @@
 //! Filter DSL: tokenize, name prefix resolution, arg types, precise errors
 //!
-//! Grammar: `NAME args…` applied left to right; `/…/` regex args (`\/` escapes,
-//! optional inline `i` flag); `@N` char positions (negative counts from the
-//! end); bare tokens are literals; `pad:N`/`ord`/ `from:N` modifiers.
-//! `for <PATTERN> <FILTER>` binds a scope (regex when the pattern is
-//! slash-delimited, glob otherwise) to the single following filter.
-//!
 //! Argument positions are filter-specific, so a bare token that happens to be a
 //! filter name is still taken as an argument when the filter expects one there
 //! (`insert update @0` inserts the literal `update`).
@@ -44,9 +38,10 @@ pub enum Step {
     Insert {
         text: String,
         at: InsertAt,
-        pad: Option<usize>,
+        pad: Option<char>,
         ord: bool,
         from: i64,
+        step: i64,
         scope: Option<Scope>,
     },
     Cut {
@@ -131,7 +126,7 @@ pub const FILTER_NAMES: &[&str] = &[
 fn usage(name: &str) -> &'static str {
     match name {
         "insert" => {
-            "insert TEXT (@POS | after|before /PATTERN/) [pad:N] [ord] [from:N]"
+            "insert TEXT (@POS | (after|before) /PATTERN/) [pad:C] [from:N] [step:M] [ord]"
         }
         "cut" => "cut A+B | cut A..B",
         "update" => "update /PATTERN/ REPL",
@@ -297,14 +292,15 @@ fn parse_scope(tok: &str) -> Result<Scope, DslError> {
 /// Modifier-shaped token check (used to decide where `insert` args end).
 fn is_mod(tok: &str) -> bool {
     tok == "ord"
-        || (tok.starts_with("pad:")
-            && tok[4..].bytes().all(|b| b.is_ascii_digit())
-            && !tok[4..].is_empty())
-        || (tok.starts_with("from:") && {
-            let body = &tok[5..];
-            let digits = body.strip_prefix('-').unwrap_or(body);
-            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-        })
+        || tok.starts_with("pad:")
+        || ((tok.starts_with("from:") || tok.starts_with("step:"))
+            && signed_int_shaped(&tok[5..]))
+}
+
+/// Digits with an optional leading `-`.
+fn signed_int_shaped(body: &str) -> bool {
+    let digits = body.strip_prefix('-').unwrap_or(body);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub fn parse(tokens: &[String]) -> Result<Program, DslError> {
@@ -377,17 +373,22 @@ pub fn parse(tokens: &[String]) -> Result<Program, DslError> {
                 let mut pad = None;
                 let mut ord = false;
                 let mut from = 1i64;
+                let mut step = None;
                 while i < tokens.len() && is_mod(&tokens[i]) {
                     let t = tokens[i].clone();
                     if let Some(p) = t.strip_prefix("pad:") {
                         if pad.is_some() {
                             return Err(DslError::new("insert: pad given twice"));
                         }
-                        let n = parse_int(p, "pad:N", false)?;
-                        if n < 1 {
-                            return Err(DslError::new("insert: pad must be ≥ 1"));
+                        let mut cs = p.chars();
+                        match (cs.next(), cs.next()) {
+                            (Some(c), None) => pad = Some(c),
+                            _ => {
+                                return Err(DslError::new(format!(
+                                    "insert: pad takes exactly one character, got {t:?}"
+                                )))
+                            }
                         }
-                        pad = Some(n as usize);
                     } else if t == "ord" {
                         if ord {
                             return Err(DslError::new("insert: ord given twice"));
@@ -395,6 +396,11 @@ pub fn parse(tokens: &[String]) -> Result<Program, DslError> {
                         ord = true;
                     } else if let Some(f) = t.strip_prefix("from:") {
                         from = parse_int(f, "from:N", true)?;
+                    } else if let Some(s) = t.strip_prefix("step:") {
+                        if step.is_some() {
+                            return Err(DslError::new("insert: step given twice"));
+                        }
+                        step = Some(parse_int(s, "step:M", true)?);
                     }
                     i += 1;
                 }
@@ -404,6 +410,7 @@ pub fn parse(tokens: &[String]) -> Result<Program, DslError> {
                     pad,
                     ord,
                     from,
+                    step: step.unwrap_or(1),
                     scope,
                 });
             }
@@ -610,10 +617,11 @@ mod tests {
                 pad: None,
                 ord: false,
                 from: 1,
+                step: 1,
                 scope: None,
             }]
         );
-        let p = parse(&toks("insert pic# @-1 pad:2 ord from:3")).unwrap();
+        let p = parse(&toks("insert pic# @-1 pad:_ ord from:3 step:2")).unwrap();
         match &p.steps[0] {
             Step::Insert {
                 text,
@@ -621,12 +629,13 @@ mod tests {
                 pad,
                 ord,
                 from,
+                step,
                 scope,
             } => {
                 assert_eq!(text, "pic#");
                 assert_eq!(*at, InsertAt::Static(-1));
-                assert_eq!(*pad, Some(2));
-                assert!(*ord && *from == 3);
+                assert_eq!(*pad, Some('_'));
+                assert!(*ord && *from == 3 && *step == 2);
                 assert!(scope.is_none());
             }
             _ => panic!(),
@@ -640,8 +649,41 @@ mod tests {
         // Stray bare token after the modifiers → next (unknown) filter.
         assert!(parse(&toks("insert x y")).is_err());
         assert!(parse(&toks("insert")).is_err());
-        assert!(parse(&toks("insert x pad:2 pad:3")).is_err());
-        assert!(parse(&toks("insert x pad:0")).is_err());
+        assert!(parse(&toks("insert x pad:_ pad:*")).is_err());
+    }
+
+    #[test]
+    fn insert_pad_char() {
+        // `pad:C` takes exactly one character; anything else is an error.
+        let p = parse(&toks("insert x @0 pad:_")).unwrap();
+        match &p.steps[0] {
+            Step::Insert { pad, .. } => assert_eq!(*pad, Some('_')),
+            _ => panic!(),
+        }
+        assert!(parse(&toks("insert x @0 pad:0")).is_ok()); // digit chars are fine
+        assert!(parse(&toks("insert x @0 pad:ab")).is_err());
+        assert!(parse(&toks("insert x @0 pad:")).is_err());
+    }
+
+    #[test]
+    fn insert_step() {
+        let p = parse(&toks("insert x @0 step:2")).unwrap();
+        match &p.steps[0] {
+            Step::Insert { step, .. } => assert_eq!(*step, 2),
+            _ => panic!(),
+        }
+        let p = parse(&toks("insert x @0 step:-3")).unwrap();
+        match &p.steps[0] {
+            Step::Insert { step, .. } => assert_eq!(*step, -3),
+            _ => panic!(),
+        }
+        // step:0 is allowed — a constant counter.
+        let p = parse(&toks("insert x @0 step:0")).unwrap();
+        match &p.steps[0] {
+            Step::Insert { step, .. } => assert_eq!(*step, 0),
+            _ => panic!(),
+        }
+        assert!(parse(&toks("insert x @0 step:2 step:3")).is_err());
     }
 
     #[test]
@@ -666,7 +708,7 @@ mod tests {
             ),
             _ => panic!(),
         }
-        let p = parse(&toks("insert -copy before /\\.jpg/ pad:2")).unwrap();
+        let p = parse(&toks("insert -copy before /\\.jpg/ pad:_")).unwrap();
         match &p.steps[0] {
             Step::Insert { at, pad, .. } => {
                 assert_eq!(
@@ -676,7 +718,7 @@ mod tests {
                         inline_ci: false
                     })
                 );
-                assert_eq!(*pad, Some(2));
+                assert_eq!(*pad, Some('_'));
             }
             _ => panic!(),
         }
@@ -694,7 +736,7 @@ mod tests {
 
     #[test]
     fn for_scopes() {
-        let p = parse(&toks("for *.jpg insert pic# @0 pad:2 delete /-copy/")).unwrap();
+        let p = parse(&toks("for *.jpg insert pic# @0 pad:_ delete /-copy/")).unwrap();
         assert_eq!(p.steps.len(), 2);
         match &p.steps[0] {
             Step::Insert { scope, text, .. } => {

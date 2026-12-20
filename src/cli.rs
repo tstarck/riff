@@ -12,7 +12,7 @@ use clap::{Args, Parser, Subcommand};
   # preview: print the renames, change nothing
   riff exec --dry-run case low
   # two-step: write a plan, review it in editor, then apply
-  riff plan delete /./ insert 'image-#.jpg' @0 pad:2
+  riff plan delete /./ insert 'image-##.jpg' @0
   riff apply"
 )]
 pub struct Cli {
