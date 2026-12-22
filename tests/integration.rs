@@ -73,6 +73,22 @@ fn case_low_ext_scoped_end_to_end() {
 }
 
 #[test]
+fn case_depth_ext_end_to_end() {
+    let d = fresh("casedepth");
+    touch(&d.join("File.TAR.GZ")); // two dots: depth:2 spans .TAR.GZ
+    touch(&d.join("Notes.TXT")); // one dot: best effort still lowercases
+    riff()
+        .args(["exec", "case", "low", "ext", "depth:2"])
+        .current_dir(&d)
+        .assert()
+        .success();
+    assert!(d.join("File.tar.gz").is_file());
+    assert!(!d.join("File.TAR.GZ").exists());
+    assert!(d.join("Notes.txt").is_file());
+    assert!(!d.join("Notes.TXT").exists());
+}
+
+#[test]
 fn insert_before_match_end_to_end() {
     let d = fresh("insmatch");
     touch(&d.join("photo.jpg"));

@@ -60,8 +60,10 @@ pub enum Step {
     Case {
         how: CaseHow,
         what: CaseWhat,
-        /// Title only: separator character set replacing the default.
+        /// Separator character set replacing the default.
         sep: Option<String>,
+        /// Number of dot-separated parts the extension spans.
+        depth: usize,
         scope: Option<Scope>,
     },
     Squash {
@@ -131,7 +133,9 @@ fn usage(name: &str) -> &'static str {
         "cut" => "cut A+B | cut A..B",
         "update" => "update /PATTERN/ REPL",
         "delete" => "delete /PATTERN/",
-        "case" => "case <up|upper|low|lower|title> [all|stem|ext] [sep:<chars>]",
+        "case" => {
+            "case <up|upper|low|lower|title> [all|stem|ext] [depth:N] [sep:<chars>]"
+        }
         "squash" => "squash",
         _ => unreachable!(),
     }
@@ -471,12 +475,12 @@ pub fn parse(tokens: &[String]) -> Result<Program, DslError> {
                         usage("case")
                     )));
                 }
-                let (how, method) = match tokens[i].as_str() {
-                    "up" => (CaseHow::Upper, "up"),
-                    "upper" => (CaseHow::Upper, "upper"),
-                    "low" => (CaseHow::Lower, "low"),
-                    "lower" => (CaseHow::Lower, "lower"),
-                    "title" => (CaseHow::Title, "title"),
+                let how = match tokens[i].as_str() {
+                    "up" => CaseHow::Upper,
+                    "upper" => CaseHow::Upper,
+                    "low" => CaseHow::Lower,
+                    "lower" => CaseHow::Lower,
+                    "title" => CaseHow::Title,
                     other => {
                         return Err(DslError::new(format!(
                             "case method must be up/upper, low/lower, or title, got {other:?}"
@@ -504,16 +508,12 @@ pub fn parse(tokens: &[String]) -> Result<Program, DslError> {
                     CaseWhat::All
                 };
                 let mut sep: Option<String> = None;
+                let mut depth: Option<usize> = None;
                 while i < tokens.len() {
                     let t = tokens[i].clone();
                     // A token that starts the next filter ends the options.
                     if is_next_filter(&t) {
                         break;
-                    }
-                    if how != CaseHow::Title {
-                        return Err(DslError::new(format!(
-                            "case {method} takes no options; unexpected {t:?}"
-                        )));
                     }
                     if let Some(s) = t.strip_prefix("sep:") {
                         if s.is_empty() {
@@ -525,9 +525,18 @@ pub fn parse(tokens: &[String]) -> Result<Program, DslError> {
                             return Err(DslError::new("case: sep: given twice"));
                         }
                         sep = Some(s.to_string());
+                    } else if let Some(d) = t.strip_prefix("depth:") {
+                        let n = parse_int(d, "depth:N", false)?;
+                        if n < 1 {
+                            return Err(DslError::new("case: depth must be ≥ 1"));
+                        }
+                        if depth.is_some() {
+                            return Err(DslError::new("case: depth: given twice"));
+                        }
+                        depth = Some(n as usize);
                     } else {
                         return Err(DslError::new(format!(
-                            "case title: unknown option {t:?} (options: sep:<chars>)"
+                            "case: unknown option {t:?} (options: sep:<chars>, depth:N)"
                         )));
                     }
                     i += 1;
@@ -536,6 +545,7 @@ pub fn parse(tokens: &[String]) -> Result<Program, DslError> {
                     how,
                     what,
                     sep,
+                    depth: depth.unwrap_or(1),
                     scope,
                 });
             }
@@ -836,6 +846,7 @@ mod tests {
                 how: CaseHow::Lower,
                 what: CaseWhat::All,
                 sep: None,
+                depth: 1,
                 scope: None
             }]
         );
@@ -864,11 +875,13 @@ mod tests {
                     how: h,
                     what,
                     sep,
+                    depth,
                     scope,
                 } => {
                     assert_eq!(*h, how, "case {tok}");
                     assert_eq!(*what, CaseWhat::All, "case {tok}");
                     assert!(sep.is_none(), "case {tok}");
+                    assert_eq!(*depth, 1, "case {tok}");
                     assert!(scope.is_none(), "case {tok}");
                 }
                 _ => panic!("case {tok}"),
@@ -911,10 +924,19 @@ mod tests {
             }
             _ => panic!(),
         }
-        // up/low take no options.
+        // Unknown options are rejected on any method.
         assert!(parse(&toks("case low word")).is_err());
-        assert!(parse(&toks("case up sep:_")).is_err());
         assert!(parse(&toks("case lower foo")).is_err());
+        // Options the method cannot use parse and are stored; the apply
+        // side ignores them (`sep:` only means something to `title`).
+        let p = parse(&toks("case up sep:_")).unwrap();
+        match &p.steps[0] {
+            Step::Case { what, sep, .. } => {
+                assert_eq!(*what, CaseWhat::All);
+                assert_eq!(sep.as_deref(), Some("_"));
+            }
+            _ => panic!(),
+        }
         // Option errors.
         assert!(parse(&toks("case title sep:_ sep:_")).is_err());
         assert!(parse(&toks("case title sep:")).is_err());
@@ -939,6 +961,63 @@ mod tests {
             Step::Case { scope, .. } => assert!(scope.is_some()),
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn case_depth_option() {
+        // depth:N parses on a stem/ext target.
+        let p = parse(&toks("case low ext depth:2")).unwrap();
+        match &p.steps[0] {
+            Step::Case { what, depth, .. } => {
+                assert_eq!(*what, CaseWhat::Ext);
+                assert_eq!(*depth, 2);
+            }
+            _ => panic!(),
+        }
+        let p = parse(&toks("case up stem depth:3")).unwrap();
+        match &p.steps[0] {
+            Step::Case { what, depth, .. } => {
+                assert_eq!(*what, CaseWhat::Stem);
+                assert_eq!(*depth, 3);
+            }
+            _ => panic!(),
+        }
+        // Default is 1.
+        let p = parse(&toks("case low ext")).unwrap();
+        match &p.steps[0] {
+            Step::Case { depth, .. } => assert_eq!(*depth, 1),
+            _ => panic!(),
+        }
+        // depth and sep coexist (title + stem/ext).
+        let p = parse(&toks("case title ext depth:2 sep:_")).unwrap();
+        match &p.steps[0] {
+            Step::Case { sep, depth, .. } => {
+                assert_eq!(sep.as_deref(), Some("_"));
+                assert_eq!(*depth, 2);
+            }
+            _ => panic!(),
+        }
+        // Options without a stem/ext target parse and are stored; the apply
+        // side ignores them (`depth:` only means something to stem/ext).
+        for toks_str in ["case low depth:2", "case low all depth:2"] {
+            let p = parse(&toks(toks_str)).unwrap();
+            match &p.steps[0] {
+                Step::Case { what, depth, .. } => {
+                    assert_eq!(*what, CaseWhat::All, "{toks_str}");
+                    assert_eq!(*depth, 2, "{toks_str}");
+                }
+                _ => panic!(),
+            }
+        }
+        // Value rules.
+        assert!(parse(&toks("case low ext depth:0")).is_err());
+        assert!(parse(&toks("case low ext depth:-1")).is_err());
+        assert!(parse(&toks("case low ext depth:ab")).is_err());
+        assert!(parse(&toks("case low ext depth:")).is_err());
+        assert!(parse(&toks("case low ext depth:2 depth:3")).is_err());
+        // Options stop at the next step.
+        let p = parse(&toks("case low ext depth:2 squash")).unwrap();
+        assert_eq!(p.steps.len(), 2);
     }
 
     #[test]

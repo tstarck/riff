@@ -67,14 +67,23 @@ pub fn check(name: &str) -> Result<(String, Hygiene), NameError> {
     Ok((name.to_string(), h))
 }
 
-/// Split a name into stem and extension
+/// Split a name into stem and extension.
 ///
-/// Extension includes separating dot, so `stem + ext == name`.  A leading dot
-/// (hidden file) or a trailing dot does not separate an extension.
-pub fn split_ext(name: &str) -> (&str, &str) {
-    match name.rfind('.') {
-        Some(i) if i > 0 && i + 1 < name.len() => (&name[..i], &name[i..]),
-        _ => (name, ""),
+/// The extension may span up to `depth` dot-separated parts, but less when the
+/// name has fewer dots. Extension includes the separating dot, so `stem + ext
+/// == name`. Leading or trailing dot does not count as extension separator.
+pub fn split_ext_n(name: &str, depth: usize) -> (&str, &str) {
+    let dots: Vec<usize> = name.match_indices('.').map(|(i, _)| i).collect();
+    // Best effort: never reach past the last dot.
+    let n = dots.len().min(depth);
+    // The n-th dot from the end; n == 0 finds nothing.
+    let Some(&i) = dots.get(dots.len() - n) else {
+        return (name, "");
+    };
+    if i > 0 && i + 1 < name.len() {
+        (&name[..i], &name[i..])
+    } else {
+        (name, "")
     }
 }
 
@@ -149,18 +158,27 @@ mod tests {
     }
 
     #[test]
-    fn split_ext_table() {
-        assert_eq!(split_ext("file.txt"), ("file", ".txt"));
-        assert_eq!(split_ext("a.TXT"), ("a", ".TXT"));
-        // last dot wins; earlier dots stay in the stem
-        assert_eq!(split_ext("a.b.txt"), ("a.b", ".txt"));
-        assert_eq!(split_ext("archive.tar.gz"), ("archive.tar", ".gz"));
-        // no dot at all
-        assert_eq!(split_ext("noext"), ("noext", ""));
-        // leading dot = hidden file, no extension
-        assert_eq!(split_ext(".hidden"), (".hidden", ""));
-        // trailing dot: nothing after it
-        assert_eq!(split_ext("a."), ("a.", ""));
+    fn split_ext_n_table() {
+        // depth 1 is the classic last-dot split; earlier dots stay in the stem.
+        assert_eq!(split_ext_n("file.txt", 1), ("file", ".txt"));
+        assert_eq!(split_ext_n("a.TXT", 1), ("a", ".TXT"));
+        assert_eq!(split_ext_n("a.b.txt", 1), ("a.b", ".txt"));
+        assert_eq!(split_ext_n("archive.tar.gz", 1), ("archive.tar", ".gz"));
+        // depth 2 spans the two-part extension.
+        assert_eq!(split_ext_n("archive.tar.gz", 2), ("archive", ".tar.gz"));
+        // best effort: fewer dots than depth → the last dot.
+        assert_eq!(split_ext_n("notes.txt", 2), ("notes", ".txt"));
+        // depth beyond the dot count caps at the last dot.
+        assert_eq!(split_ext_n("archive.tar.gz", 3), ("archive", ".tar.gz"));
+        // no dots → no extension.
+        assert_eq!(split_ext_n("noext", 1), ("noext", ""));
+        assert_eq!(split_ext_n("README", 2), ("README", ""));
+        // leading dot = hidden file, no extension, at any depth.
+        assert_eq!(split_ext_n(".hidden", 1), (".hidden", ""));
+        assert_eq!(split_ext_n(".bashrc", 2), (".bashrc", ""));
+        // trailing dot: nothing after it, no extension.
+        assert_eq!(split_ext_n("a.", 1), ("a.", ""));
+        assert_eq!(split_ext_n("a.", 2), ("a.", ""));
     }
 
     #[test]

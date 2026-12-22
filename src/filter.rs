@@ -143,8 +143,10 @@ enum Op {
     Case {
         how: CaseHow,
         what: CaseWhat,
-        /// Title + custom `sep:`; `None` uses the default separator set.
+        /// Custom separator characters or `None` for the default set.
         sep: Option<regex::Regex>,
+        /// How many dot-separated parts the extension spans.
+        depth: usize,
     },
     Squash,
 }
@@ -470,6 +472,7 @@ pub fn apply(
                 how,
                 what,
                 sep,
+                depth,
                 scope,
             } => {
                 // Custom `sep:<chars>`: same shape as the default regex
@@ -496,6 +499,7 @@ pub fn apply(
                         how: *how,
                         what: *what,
                         sep,
+                        depth: *depth,
                     },
                     scope.as_ref(),
                 )
@@ -597,7 +601,12 @@ pub fn apply(
                         changed = true;
                     }
                 }
-                Op::Case { how, what, sep } => {
+                Op::Case {
+                    how,
+                    what,
+                    sep,
+                    depth,
+                } => {
                     let case = |s: &str| match how {
                         CaseHow::Lower => s.to_lowercase(),
                         CaseHow::Upper => s.to_uppercase(),
@@ -608,11 +617,11 @@ pub fn apply(
                     let new = match what {
                         CaseWhat::All => case(&name),
                         CaseWhat::Stem => {
-                            let (s, e) = name::split_ext(&name);
+                            let (s, e) = name::split_ext_n(&name, *depth);
                             format!("{}{}", case(s), e)
                         }
                         CaseWhat::Ext => {
-                            let (s, e) = name::split_ext(&name);
+                            let (s, e) = name::split_ext_n(&name, *depth);
                             format!("{}{}", s, case(e))
                         }
                     };
@@ -923,6 +932,46 @@ mod tests {
         assert_eq!(dsts(&f), vec!["PHOTO.TAR.gz"]);
         let f = run(&["case", "low", "stem"], &["Photo.JPG"]).unwrap();
         assert_eq!(dsts(&f), vec!["photo.JPG"]);
+    }
+
+    #[test]
+    fn case_depth_option() {
+        // depth:2 spans the two-part extension.
+        let f = run(&["case", "low", "ext", "depth:2"], &["FILE.TAR.GZ"]).unwrap();
+        assert_eq!(dsts(&f), vec!["FILE.tar.gz"]);
+        let f = run(&["case", "up", "ext", "depth:2"], &["photo.tar.gz"]).unwrap();
+        assert_eq!(dsts(&f), vec!["photo.TAR.GZ"]);
+        let f = run(&["case", "up", "stem", "depth:2"], &["photo.tar.gz"]).unwrap();
+        assert_eq!(dsts(&f), vec!["PHOTO.tar.gz"]);
+        // depth:1 is the default.
+        let f = run(&["case", "up", "ext", "depth:1"], &["photo.tar.gz"]).unwrap();
+        assert_eq!(dsts(&f), vec!["photo.tar.GZ"]);
+        // Best effort: one dot → the last dot still forms an extension.
+        let f = run(&["case", "up", "ext", "depth:2"], &["notes.txt"]).unwrap();
+        assert_eq!(dsts(&f), vec!["notes.TXT"]);
+        // Depth past the dot count caps at the last dot.
+        let f = run(&["case", "up", "ext", "depth:3"], &["photo.tar.gz"]).unwrap();
+        assert_eq!(dsts(&f), vec!["photo.TAR.GZ"]);
+        // Leading and trailing dots still mean "no extension" at any depth.
+        let f = run(&["case", "up", "ext", "depth:2"], &[".bashrc"]).unwrap();
+        assert_eq!(dsts(&f), vec![".bashrc"]);
+        let f = run(&["case", "up", "stem", "depth:2"], &[".bashrc"]).unwrap();
+        assert_eq!(dsts(&f), vec![".BASHRC"]);
+        let f = run(&["case", "up", "ext", "depth:2"], &["README"]).unwrap();
+        assert_eq!(dsts(&f), vec!["README"]);
+    }
+
+    #[test]
+    fn case_inert_options_are_ignored() {
+        // `sep:` only means something to `title`, `depth:` only to
+        // `stem`/`ext`. Elsewhere they parse and change nothing.
+        let f = run(&["case", "up", "sep:_"], &["Hello_World.TXT"]).unwrap();
+        assert_eq!(dsts(&f), vec!["HELLO_WORLD.TXT"]);
+        let f = run(&["case", "low", "all", "depth:2"], &["FILE.TAR.GZ"]).unwrap();
+        assert_eq!(dsts(&f), vec!["file.tar.gz"]);
+        // Implicit `all` behaves the same.
+        let f = run(&["case", "low", "depth:2"], &["FILE.TAR.GZ"]).unwrap();
+        assert_eq!(dsts(&f), vec!["file.tar.gz"]);
     }
 
     #[test]
