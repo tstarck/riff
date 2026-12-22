@@ -20,20 +20,19 @@ Riff is a powerful and safe file batch rename utility using filters and workflow
 
 ### Filters
 
-Filters are positional arguments, applied left to right to each file name. A filter name is matched exactly or by unique prefix i.e. `ins` → `insert`.
+Filters are positional arguments, applied left to right. A filter name is matched exactly or by unique prefix e.g. `ins` → `insert`.
 
-| Filter | Arguments | Effect |
-| ------ | ----- | ------ |
-| `insert` | `TEXT [@POS] [pad:N] [ord] [roman] [from:N]` | Insert `TEXT` at `@POS` (default: end; negative counts from the end). `#` runs in `TEXT` are replaced by a counter that increments per renamed entry — `for *.jpg insert pic##` yields `pic1.jpg`, `pic2.jpg`, …; `pad:N` zero-pads, `ord` appends `st`/`nd`/`rd`/`th`, `roman` switches to roman numerals, `from:N` sets the start value. |
-| `delete` | `/PATTERN/` | Remove every match. |
-| `cut` | `A±B \| A..B` | Remove part of the name. Span `A±B`: anchor at 0-based `A` (negative counts from the end), remove `B` characters — a negative `B` removes leftward from the anchor. Range `A..B`: the half-open 0-based region `[A, B)`, endpoints may be negative (counted from the end). Clamped to the name; an empty region removes nothing. |
-| `update` | `/PATTERN/ REPL` | Regex substitution. `$1`/`$name` group references are validated at parse time; an invalid reference is an error. |
-| `case` | `<up\|upper\|low\|lower\|title> [all\|stem\|ext] [sep:<chars>]` | Change capitalization of the filename `stem`, the `ext` (extension), or all of it (default). Case can be `upper`, `lower`, or `title`. Title case is applied to the first char and the char after every separator (whitespace, `_ , : ; ( ) [ ] -`). Use `sep:<chars>` to replace separator set. |
-| `squash` | - | Transliterate Latin diacritics to ASCII (`café` → `cafe`); other scripts pass through unchanged. |
+| Filter | Syntax | Description |
+| ------ | ------ | ----------- |
+| `insert` | `TEXT (@POS \| (after\|before) /PATTERN/) [pad:C] [from:N] [step:M] [ord]` | Insert text at position with an optional numerical counter. |
+| `cut` | `A±B \| A..B` | Remove a substring by character count (span) or absolute index (range). |
+| `delete` | `/PATTERN/` | Remove every match of a regex pattern. |
+| `update` | `/PATTERN/ TEXT` | Substitute pattern with text allowing `$0`/`$1`/`$name` group references. |
+| `case` | `<up\|upper\|low\|lower\|title> [all\|stem\|ext] [depth:N] [sep:<chars>]` | Change capitalization of the whole filename, its stem, or the extension. |
+| `squash` | — | Transliterate Latin diacritics to ASCII (`café` → `cafe`). |
+| `for` | `PATTERN FILTER` | A meta filter i.e. the next filter is applied only to filenames matching `PATTERN` — a glob, or a regex. |
 
-| Keyword | Usage | Effect |
-| ------- | ----- | ------ |
-| `for` | `PATTERN FILTER` | Apply the next filter only to names matching `PATTERN` — a glob (which does not cross `/`), or a regex when wrapped in `/…/`. |
+Full syntax and examples for every filter are below in the [Filter reference](#filter-reference) section.
 
 ### Plan file
 
@@ -125,6 +124,187 @@ The `-f` flag can be used to force overwrite existing files, but by default Riff
 
 - Long names are truncated to the terminal width (CJK-width aware) except when `--debug` flag is used.
 - Colours are off when stdout is not a TTY, with `--no-color`, or with `NO_COLOR`/`RIFF_NO_COLOR` in the environment.
+
+## Filter reference
+
+Filters are applied in given order on each filename (unless scoped with `for` meta filter). Positions are 0-based character indices. Negative values are supported whenever possible, and they count backward and from the end of the filename.
+
+Regex arguments are slash fenced and accept an inline case-insensitivity flag i.e. (`/…/i`). Patterns use the [syntax of the Rust regex crate](https://docs.rs/regex/latest/regex/#syntax).
+
+### `insert`
+
+```
+insert TEXT (@POS | after /PATTERN/ | before /PATTERN/) [pad:C] [from:N] [step:M] [ord]
+```
+
+Insert `TEXT` into the name at an explicit position. The position is required and must be one of:
+
+- **`@POS`** — a static character offset. `@0` is the front; a negative offset counts from the end (`@-1` is before the last character). The offset must land within the name i.e. the index does not loop.
+- **`after /PATTERN/`** — insert directly after the first regex match.
+- **`before /PATTERN/`** — insert directly before the first regex match.
+
+A position which does not exist (static offset) or does not match (regex) skips the file and spends no counter number. To append at the end of a filename, use `after /$/`.
+
+**Counter.** A run of `#` in `TEXT` is replaced by a per-file counter that increments for each file the insert actually applies to. Every `#` run in one `TEXT` gets the same value, and each `insert` in a pipeline keeps its own counter. Modifiers shape it:
+
+- (default) — a natural number counter starting from `1` with step of `1` and zero-padded if needed
+- `pad:C` — use character `C` for padding instead of zero
+- `from:N` — set the start value of the counter to `N` (may be negative).
+- `step:M` — increment the counter by `M` (may be negative).
+- `ord` — append an ordinal suffix (`1st`, `2nd`, `3rd`, …).
+
+```
+insert . @0                    gitignore  →  .gitignore
+insert -copy before /\.jpg/    photo.jpg  →  photo-copy.jpg
+insert .gz after /$/           pack.tar   →  pack.tar.gz
+
+insert " - ##" @6    artist - song a.txt  →  artist - 01 - song a.txt
+                     artist - song b.txt  →  artist - 02 - song b.txt
+```
+
+### `cut`
+
+```
+cut A+B | A-B
+cut A..B
+```
+
+Remove a contiguous run of characters. All positions are 0-based, and any position may be negative, counting backward from the end of the name.
+
+**Span — `cut A+B` / `cut A-B`.** Anchor at `A`, then remove `B` characters. The removed region is the half-open span between the anchor and `A + B`.
+
+- `A` (anchor) — where removal begins; may be negative, and is clamped to the name before the region is computed.
+- `B` (count) — how many characters to remove; positive removes rightward from the anchor, negative removes leftward.
+
+```
+cut 1+2       example.txt     →  emple.txt
+cut 3-2       example.txt     →  emple.txt   (same cut but leftwards)
+cut -2-4      example.txt.gz  →  example.gz
+cut 1+0       empty.txt       →  empty.txt   (no-op)
+```
+
+**Range — `cut A..B`.** The half-open region `[A, B)` — includes `A`, excludes `B`. Both endpoints may be negative. If the region is empty or inverted (`A ≥ B` after resolution), nothing is removed; that is not an error.
+
+```
+cut 2..5      example.txt   →  exle.txt
+cut -9..-6    example.txt   →  exle.txt
+cut 5..2      inverted.txt  →  inverted.txt  (no-op)
+cut 3..3      empty.txt     →  empty.txt     (no-op)
+```
+
+### `delete`
+
+```
+delete /PATTERN/
+```
+
+Remove every match of the regex. A file with no match is left unchanged.
+
+```
+delete /-copy\d+/    a-copy2.txt  →  a.txt
+                     b-moved.txt  →  b-moved.txt
+```
+
+### `update`
+
+```
+update /PATTERN/ TEXT
+```
+
+Replace every regex match with `TEXT`. The pattern is applied as many times as it matches. The `TEXT` is free to use any applicable capture groups, for example:
+
+- `$0` — the whole match
+- `$1`, `$2`, … — captures by index
+- `$name` or `${name}` — a named group
+- `$$` — a literal `$`
+
+An unbraced reference greedily consumes valid group name characters (`[A-Za-z0-9_]`), therefore `$1a` is a group named `1a`, not group `1` followed by `a`. Use `${…}` to disambiguate. Referencing a group the pattern does not have is an error, caught before any rename, and aborting the run.
+
+```
+update /(\d+)(\d+)/ $2-$1       a12-b34   →  a2-1-b4-3
+update /(ella)/ $0-$1-$1        umbrella  →  umbrella-ella-ella
+update /(?<nro>\d+)/ ${nro}0    file-12   →  file-120
+update /A/i o                   nAan      →  noon
+```
+
+### `case`
+
+```
+case <up|upper|low|lower|title> [all|stem|ext] [depth:N] [sep:<chars>]
+```
+
+Change filename capitalization using standard Unicode mapping in Rust (thus for example `ß` → `SS` under `upper`).
+
+#### How
+
+- `up`/`upper`: UPPERCASE
+- `low`/`lower`: lowercase
+- `title`: Title Case
+
+#### What
+
+- `all`: default, the whole name
+- `stem`: the filename without its extension
+- `ext`: the extension only
+
+The filename splits to a stem and an extension. A name with no extension treats `ext` as a no-op and `stem` as the whole name. A leading dot (a hidden file like `.gitignore`) is not an extension.
+
+#### Options
+
+##### `depth`
+
+By default the extension split is done at the last dot, but multipart extensions are supported with `depth:N`. When set, the split is done at the `N`th dot from the end. If the filename has fewer dots than `N` the split happens at the first dot (i.e. the extension is as long as possible).
+
+##### `sep`
+
+Title case uppercases the first character and the character after every separator. The default separators are whitespace, `_`, `,`, `:`, `;`, `(`, `)`, `[`, `]`, and `-`. Use `sep:<chars>` to replace the default separator set with these characters.
+
+```
+case up stem    license            →  LICENSE
+                readme.md          →  README.md
+
+case low ext depth:2    IMG_0007.JPG    →  IMG_0007.jpg    (only one dot, one extension applies)
+                        Release.TAR.GZ  →  Release.tar.gz
+
+case title           hi all_foo-bar.txt  →  Hi All_Foo-Bar.txt
+case title sep:_-    hello world         →  Hello world         (space no longer applies)
+```
+
+### `squash`
+
+Transliterate Latin diacritics to ASCII. Takes no arguments. Two mechanisms:
+
+- A curated table for Latin characters with no canonical decomposition: `ß`→`ss`, `æ`→`ae`, `Æ`→`AE`, `œ`→`oe`, `ø`→`o`, `Ø`→`O`, `þ`→`th`, `ð`→`d`, `ſ`→`s`, `ı`→`i`, `ƒ`→`f`.
+- Otherwise, Unicode NFD decomposition with the combining marks stripped, keeping the base — but only when the base is Latin.
+
+Non-Latin scripts pass through unchanged; in a mixed name only the Latin parts are squashed.
+
+```
+squash    straße      →  strasse
+squash    café-naïve  →  cafe-naive
+squash    ファイル     →  ファイル  (no change)
+```
+
+### `for` — a scoping meta-filter
+
+```
+for PATTERN FILTER
+```
+
+Apply the filter only to filenames matching `PATTERN`, where the `PATTERN` is either:
+
+- A **glob** (default): `*` and `?` do not cross `/`, but `**` does.
+- A **regex**, when wrapped in `/…/`: matched against the path of the file relative to the working directory.
+
+The scope is evaluated against the name as it evolves, so a `for` sees the result of any preceding filter. A counter inside a scoped filter numbers only the files it actually applies to.
+
+```
+for *.jpg insert "#-" @0    cat.jpg    →  1-cat.jpg
+                            dog.jpg    →  2-dog.jpg
+                            bunny.txt  →  bunny.txt  (out of scope)
+
+for /docs/ case up          docs/a.jpg  →  docs/A.JPG
+```
 
 ## Build
 

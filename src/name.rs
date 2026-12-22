@@ -168,7 +168,8 @@ mod tests {
         assert_eq!(split_ext_n("archive.tar.gz", 2), ("archive", ".tar.gz"));
         // best effort: fewer dots than depth → the last dot.
         assert_eq!(split_ext_n("notes.txt", 2), ("notes", ".txt"));
-        // depth beyond the dot count caps at the last dot.
+        // depth beyond the dot count caps at the first dot: the extension
+        // spans all parts.
         assert_eq!(split_ext_n("archive.tar.gz", 3), ("archive", ".tar.gz"));
         // no dots → no extension.
         assert_eq!(split_ext_n("noext", 1), ("noext", ""));

@@ -949,7 +949,8 @@ mod tests {
         // Best effort: one dot → the last dot still forms an extension.
         let f = run(&["case", "up", "ext", "depth:2"], &["notes.txt"]).unwrap();
         assert_eq!(dsts(&f), vec!["notes.TXT"]);
-        // Depth past the dot count caps at the last dot.
+        // Depth past the dot count caps at the first dot: the extension
+        // spans all parts.
         let f = run(&["case", "up", "ext", "depth:3"], &["photo.tar.gz"]).unwrap();
         assert_eq!(dsts(&f), vec!["photo.TAR.GZ"]);
         // Leading and trailing dots still mean "no extension" at any depth.
