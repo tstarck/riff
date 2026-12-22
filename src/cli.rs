@@ -8,12 +8,17 @@ use clap::{Args, Parser, Subcommand};
     about = "A powerful and safe file batch renamer",
     arg_required_else_help = true,
     subcommand_required = true,
+    // The custom subcommand replaces the built-in `help`, which only knows
+    // subcommand names.
+    disable_help_subcommand = true,
     after_help = "EXAMPLES:
   # preview: print the renames, change nothing
   riff exec --dry-run case low
   # two-step: write a plan, review it in editor, then apply
   riff plan delete /./ insert 'image-##.jpg' @0
-  riff apply"
+  riff apply
+  # help: filter reference
+  riff help update"
 )]
 pub struct Cli {
     /// Global arguments applicable to all commands.
@@ -69,6 +74,15 @@ pub enum Cmd {
     Plan(Plan),
     /// Apply the changes described in a plan file.
     Apply(Apply),
+    /// Print help for a filter or a subcommand.
+    Help(Help),
+}
+
+/// Arguments for the `help` subcommand.
+#[derive(Debug, Args)]
+pub struct Help {
+    /// The topic i.e. a filter name or a subcommand.
+    pub topic: Option<String>,
 }
 
 /// Arguments for scanning files.

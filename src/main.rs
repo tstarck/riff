@@ -3,6 +3,7 @@ mod counter;
 mod dsl;
 mod filter;
 mod fsprobe;
+mod help;
 mod name;
 mod order;
 mod output;
@@ -66,6 +67,31 @@ fn dispatch(cli: &cli::Cli, out: &output::Out) -> Result<(), MainError> {
         cli::Cmd::Plan(p) => cmd_plan(cli, out, p),
         cli::Cmd::Apply(a) => cmd_apply(cli, out, a),
         cli::Cmd::Exec(x) => cmd_exec(cli, out, x),
+        cli::Cmd::Help(h) => cmd_help(h.topic.as_deref()),
+    }
+}
+
+/// `help [topic]`: topic can be a subcommand or a filter name; no topic prints
+/// the top-level help.
+fn cmd_help(topic: Option<&str>) -> Result<(), MainError> {
+    use clap::Parser;
+    let Some(topic) = topic else {
+        cli::Cli::parse_from(["riff", "--help"]);
+        unreachable!("clap exits while printing help");
+    };
+    match help::resolve(topic).map_err(MainError::usage)? {
+        help::Topic::Subcommand(name) => {
+            cli::Cli::parse_from(["riff", name, "--help"]);
+            unreachable!("clap exits while printing help");
+        }
+        help::Topic::Overview => {
+            println!("{}", help::overview_text());
+            Ok(())
+        }
+        help::Topic::Filter(name) => {
+            println!("{}", help::filter_text(name));
+            Ok(())
+        }
     }
 }
 

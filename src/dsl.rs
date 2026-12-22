@@ -125,7 +125,9 @@ pub const FILTER_NAMES: &[&str] = &[
     "update",
 ];
 
-fn usage(name: &str) -> &'static str {
+/// Syntax line for a filter name; shared by parse-error hints and the
+/// `riff help` texts so the two cannot drift.
+pub(crate) fn usage(name: &str) -> &'static str {
     match name {
         "insert" => {
             "insert TEXT (@POS | (after|before) /PATTERN/) [pad:C] [from:N] [step:M] [ord]"
@@ -137,6 +139,7 @@ fn usage(name: &str) -> &'static str {
             "case <up|upper|low|lower|title> [all|stem|ext] [depth:N] [sep:<chars>]"
         }
         "squash" => "squash",
+        "for" => "for PATTERN FILTER",
         _ => unreachable!(),
     }
 }

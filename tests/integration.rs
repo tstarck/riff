@@ -89,6 +89,63 @@ fn case_depth_ext_end_to_end() {
 }
 
 #[test]
+fn help_filter_topics() {
+    riff()
+        .args(["help", "cut"])
+        .assert()
+        .success()
+        .stdout(contains("cut A+B | cut A..B"));
+    // Unique prefixes resolve like filter names in programs.
+    riff()
+        .args(["help", "ins"])
+        .assert()
+        .success()
+        .stdout(contains("insert TEXT"));
+    riff()
+        .args(["help", "for"])
+        .assert()
+        .success()
+        .stdout(contains("for PATTERN FILTER"));
+    // The overview names every filter.
+    riff()
+        .args(["help", "filters"])
+        .assert()
+        .success()
+        .stdout(contains("insert"))
+        .stdout(contains("squash"))
+        .stdout(contains("riff help <filter>"));
+}
+
+#[test]
+fn help_keeps_subcommand_and_top_level_help() {
+    riff()
+        .args(["help"])
+        .assert()
+        .success()
+        .stdout(contains("Usage: riff"))
+        .stdout(contains("riff help insert"));
+    riff()
+        .args(["help", "exec"])
+        .assert()
+        .success()
+        .stdout(contains("Execute renames based on filters"));
+}
+
+#[test]
+fn help_bad_topic_is_a_usage_error() {
+    riff()
+        .args(["help", "c"])
+        .assert()
+        .code(2)
+        .stderr(contains("ambiguous"));
+    riff()
+        .args(["help", "nope"])
+        .assert()
+        .code(2)
+        .stderr(contains("unknown help topic"));
+}
+
+#[test]
 fn insert_before_match_end_to_end() {
     let d = fresh("insmatch");
     touch(&d.join("photo.jpg"));
